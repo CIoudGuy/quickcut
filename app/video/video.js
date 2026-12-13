@@ -2751,7 +2751,11 @@ export function mount(root) {
     if (e.target?.type === "range" && !mod(e) && /^(ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Home|End|PageUp|PageDown)$/.test(k)) return;
     const layer = topLayer();
     if (layer) {
-      if (k === "Enter" && layer === exportLayer && !job) { e.preventDefault(); startExport(); }
+      if (k === "Enter" && layer === exportLayer && !job) { e.preventDefault(); startExport(); return; }
+      if ((m?.a.id === "undo" || m?.a.id === "redo") && !typing(e.target)) {
+        e.preventDefault();
+        if (m.a.id === "undo") undo(); else redo();
+      }
       return;
     }
     if (cropping && !mod(e) && !e.altKey) {

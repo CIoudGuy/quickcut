@@ -64,11 +64,26 @@ export async function run() {
   const origBlue = pxAt(150, 150);
   ok("fillSelection undoes", origBlue[0] === 0x33 && origBlue[2] === 0xCC, origBlue);
 
-  // Selection -> Adjust popover (Invert preset) + Apply + Undo
+  // Selection -> Adjust popover (Exposure slider + Invert + live Ctrl+Z / Ctrl+Shift+Z inside popover!) + Apply + Undo
   q.openAdjust();
   const adjEl = await until(() => document.querySelector(".ph-adj"), 2000);
   ok("Adjust dialog opens", !!adjEl);
   if (adjEl) {
+    const expSl = adjEl.querySelector('input[data-aj="exposure"]');
+    expSl.focus();
+    expSl.value = "100";
+    expSl.dispatchEvent(new Event("input", { bubbles: true }));
+    expSl.dispatchEvent(new Event("change", { bubbles: true }));
+    await wait(50);
+    // Ctrl+Z while focused on the range slider inside Adjust must step Exposure back to 0!
+    expSl.dispatchEvent(new KeyboardEvent("keydown", { key: "z", code: "KeyZ", ctrlKey: true, bubbles: true, cancelable: true }));
+    await wait(50);
+    ok("Ctrl+Z inside Adjust undoes slider drag", expSl.value === "0", expSl.value);
+    expSl.dispatchEvent(new KeyboardEvent("keydown", { key: "z", code: "KeyZ", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    await wait(50);
+    ok("Ctrl+Shift+Z inside Adjust redoes slider drag", expSl.value === "100", expSl.value);
+    expSl.dispatchEvent(new KeyboardEvent("keydown", { key: "z", code: "KeyZ", ctrlKey: true, bubbles: true, cancelable: true }));
+    await wait(50);
     adjEl.querySelector('[data-aj="inv"]').click();
     await wait(60);
     adjEl.querySelector('[data-aj="apply"]').click();

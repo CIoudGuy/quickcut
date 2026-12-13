@@ -327,7 +327,7 @@ export function intake(target, onFiles, { isActive = () => true, filter = () => 
   });
 }
 const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
-export const isTyping = (t) => t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
+export const isTyping = (t) => !!(t && (t.isContentEditable || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || (t.tagName === "INPUT" && !/^(range|checkbox|radio|button|submit|reset|color|file)$/i.test(t.type || ""))));
 
 // ── recents (IndexedDB) ─────────────────────────────────────────────────────
 // Each tool keeps its last few files: name, a small thumbnail, a line of info, the project (.qcut:

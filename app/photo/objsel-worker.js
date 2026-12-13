@@ -50,7 +50,7 @@ async function handle(m) {
     if (m.op === "init") return reply(m.id, await init(m));
     if (m.op === "embed") return reply(m.id, await embed(m));
     if (m.op === "decode") { const r = await decode(m); return reply(m.id, r, [r.mask, r.polys?.buffer].filter(Boolean)); }
-    if (m.op === "pickCand") { const r = pickCand(m); return reply(m.id, r, [r.mask, r.polys?.buffer].filter(Boolean)); }
+    if (m.op === "pickCand") { const r = await pickCand(m); return reply(m.id, r, [r.mask, r.polys?.buffer].filter(Boolean)); }
     if (m.op === "remove") return reply(m.id, await remove(m));
     if (m.op === "blend") { const r = blend(m); return reply(m.id, r, [r.mask, r.polys?.buffer].filter(Boolean)); }
     if (m.op === "outline") { const r = alphaOutline(m.alpha, m.w, m.h); return reply(m.id, r, r.polys ? [r.polys.buffer] : []); }
@@ -299,7 +299,7 @@ function frameScale() {
   const F = md.frame || md.size, s = F / Math.max(W, H);
   return [Math.round(W * s) / W, Math.round(H * s) / H];
 }
-async function runDecoder(points, box, obj, multi) {
+async function runDecoder(points, box, obj, multi, hover = false) {
   const [fx, fy] = frameScale();
   const P = [], L = [];
   if (box) { P.push(box[0] * fx, box[1] * fy, box[2] * fx, box[3] * fy); L.push(2, 3); }
@@ -327,40 +327,160 @@ async function runDecoder(points, box, obj, multi) {
   if (io instanceof Uint16Array) io = Float32Array.from(io, f16.to);
   for (const t of Object.values(out)) t.dispose?.();
   const plane = side * side, at = (k) => m.subarray(k * plane, (k + 1) * plane);
-  const bestMulti = () => { let j = 1; for (let k = 2; k < 4; k++) if (io[k] > io[j]) j = k; return j; };
-  // which mask the reference predictors return (see OBJECT_SELECT.md): first click = best of the
-  // three; later = the single-mask output, or for SAM 2 the best of the three when it is unstable
-  let j = multi ? bestMulti() : 0;
-  if (!multi && md.stability) {
-    const [d, th] = md.stability, a = at(0);
-    let ai = 0, au = 0;
-    for (let i = 0; i < plane; i++) { if (a[i] > d) ai++; if (a[i] > -d) au++; }
-    if (au > 0 && ai / au < th) j = bestMulti();
-  }
-  const clampLr = (src) => {
+  const clampLr = (src, addHq = hq) => {
     const outLr = Float32Array.from(src);
-    if (hq) { const h = at(T - 1); for (let i = 0; i < plane; i++) outLr[i] += h[i]; }
+    if (addHq) { const h = at(T - 1); for (let i = 0; i < plane; i++) outLr[i] += h[i]; }
     for (let i = 0; i < plane; i++) outLr[i] = outLr[i] < -32 ? -32 : outLr[i] > 32 ? 32 : outLr[i];
     return outLr;
   };
-  let cand = null;
-  const lr = clampLr(at(j));
-  if (obj != null) {
-    objs.set(obj, lr);
-    if (multi && !hq && T >= 4) {
-      // Cache all 3 nested SAM masks sorted by positive area ascending (part -> object -> whole)
-      const list = [1, 2, 3].map((k) => {
-        const arr = clampLr(at(k));
-        let area = 0;
-        for (let i = 0; i < plane; i++) if (arr[i] > 0) area++;
-        return { k, arr, area, score: io[k] };
-      }).sort((a, b) => a.area - b.area);
-      const idx = Math.max(0, list.findIndex((x) => x.k === j));
-      cands.set(obj, { side, masks: list.map((x) => x.arr), scores: list.map((x) => x.score), idx });
+  const [gsx, gsy] = gridMap(side);
+  const clickPt = points.length === 1 && points[0][2] === 1
+    ? [Math.min(side - 1, Math.max(0, Math.round((points[0][0] + 0.5) * gsx - 0.5))), Math.min(side - 1, Math.max(0, Math.round((points[0][1] + 0.5) * gsy - 0.5)))]
+    : null;
+  const buildMulti = () => [1, 2, 3].map((k) => {
+    const arr = clampLr(at(k), false);
+    const st = analyzeMask(arr, side, clickPt);
+    return { k, arr, area: st.area, frac: st.area / plane, coversClick: st.coversClick, connRatio: st.connRatio, fillRatio: st.fillRatio, score: io[k] };
+  }).sort((a, b) => a.area - b.area);
+  const pickSmart = (list) => {
+    let best = list[0];
+    for (const c of list) if (c.score > best.score) best = c;
+    if (!clickPt) return best;
+    // Prefer a cohesive single connected whole object over a tiny clicked sub-part (e.g. a dot on a mushroom
+    // or one pane of a car window) without ever jumping across separate disconnected objects or sprawling text.
+    for (let i = list.length - 1; i >= 0; i--) {
+      const c = list[i];
+      if (c === best || c.area <= best.area * 1.35) continue;
+      if (c.frac <= 0.002 || c.frac >= 0.74) continue;
+      if (!c.coversClick || c.connRatio < 0.82 || c.fillRatio < 0.22 || c.score < 0.03) continue;
+      if (best.frac >= 0.18 && c.score < best.score - 0.25) continue;
+      return c;
+    }
+    return best;
+  };
+  const bestMultiRaw = () => { let j = 1; for (let k = 2; k < 4; k++) if (io[k] > io[j]) j = k; return j; };
+  let cand = null, lr = null, score = io[0];
+  if (multi && !hq && T >= 4) {
+    const list = buildMulti();
+    const chosen = pickSmart(list);
+    const idx = Math.max(0, list.indexOf(chosen));
+    lr = chosen.arr;
+    score = chosen.score;
+    if (!hover && decBox && points.length && points.every((p) => p[2] === 1)) {
+      const ref = await refineWithHqBox(lr, side, points);
+      if (ref) { lr = ref; list[idx].arr = ref; }
+    }
+    if (obj != null) {
+      objs.set(obj, lr);
+      cands.set(obj, { side, masks: list.map((x) => x.arr), scores: list.map((x) => x.score), idx, points: points.map((p) => [...p]), hqDone: list.map((_, i) => i === idx) });
       cand = { idx, count: list.length };
-    } else cands.delete(obj);
+    }
+  } else {
+    let j = multi ? bestMultiRaw() : 0;
+    if (!multi && md.stability) {
+      const [d, th] = md.stability, a = at(0);
+      let ai = 0, au = 0;
+      for (let i = 0; i < plane; i++) { if (a[i] > d) ai++; if (a[i] > -d) au++; }
+      if (au > 0 && ai / au < th) j = bestMultiRaw();
+    }
+    lr = clampLr(at(j));
+    score = io[j];
+    if (!hover && !hq && decBox && !box && points.length && points.every((p) => p[2] === 1)) {
+      const ref = await refineWithHqBox(lr, side, points);
+      if (ref) lr = ref;
+    }
+    if (obj != null) {
+      objs.set(obj, lr);
+      cands.delete(obj);
+    }
   }
-  return { lr, side, score: io[j], cand };
+  return { lr, side, score, cand };
+}
+/** Connected-component check around clickPt on the low-res mask grid (256×256 -> <0.4 ms). */
+function analyzeMask(arr, side, clickPt) {
+  let area = 0, x0 = side, y0 = side, x1 = -1, y1 = -1;
+  for (let y = 0; y < side; y++) for (let x = 0; x < side; x++) {
+    if (arr[y * side + x] > 0) { area++; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  }
+  const fillRatio = x1 >= 0 ? area / ((x1 - x0 + 1) * (y1 - y0 + 1)) : 0;
+  if (!area || !clickPt) return { area, coversClick: false, connRatio: 0, fillRatio };
+  const [cx, cy] = clickPt;
+  let sx = -1, sy = -1;
+  if (arr[cy * side + cx] > 0) { sx = cx; sy = cy; }
+  else {
+    for (let dy = -1; dy <= 1 && sx < 0; dy++) for (let dx = -1; dx <= 1 && sx < 0; dx++) {
+      const nx = cx + dx, ny = cy + dy;
+      if (nx >= 0 && ny >= 0 && nx < side && ny < side && arr[ny * side + nx] > 0) { sx = nx; sy = ny; }
+    }
+  }
+  if (sx < 0) return { area, coversClick: false, connRatio: 0, fillRatio };
+  const vis = new Uint8Array(side * side);
+  const q = new Int32Array(area);
+  let head = 0, tail = 0;
+  const start = sy * side + sx;
+  vis[start] = 1; q[tail++] = start;
+  while (head < tail) {
+    const p = q[head++], x = p % side, y = (p - x) / side;
+    if (x > 0) { const n = p - 1; if (!vis[n] && arr[n] > 0) { vis[n] = 1; q[tail++] = n; } }
+    if (x + 1 < side) { const n = p + 1; if (!vis[n] && arr[n] > 0) { vis[n] = 1; q[tail++] = n; } }
+    if (y > 0) { const n = p - side; if (!vis[n] && arr[n] > 0) { vis[n] = 1; q[tail++] = n; } }
+    if (y + 1 < side) { const n = p + side; if (!vis[n] && arr[n] > 0) { vis[n] = 1; q[tail++] = n; } }
+  }
+  return { area, coversClick: true, connRatio: tail / area, fillRatio };
+}
+/**
+ * Max 2-pass cascade: feed the chosen click mask's tight bounding box into the SAM-HQ2 high-res
+ * decoder (`decBox`), keeping the HQ mask only when it strongly agrees (IoU >= 0.75) and preserves
+ * every positive click point. Gives SAM-HQ2 fine-detail boundaries (+0.04 to +0.10 BIoU) on clicks.
+ */
+async function refineWithHqBox(lr, side, points) {
+  if (!decBox || !img) return null;
+  let x0 = side, y0 = side, x1 = -1, y1 = -1, area = 0;
+  for (let y = 0; y < side; y++) for (let x = 0; x < side; x++) {
+    if (lr[y * side + x] > 0) { area++; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  }
+  const plane = side * side, frac = area / plane;
+  if (x1 < 0 || frac < 0.0025 || frac > 0.78) return null;
+  const [fx, fy] = frameScale(), [gsx, gsy] = gridMap(side);
+  // Convert low-res box cells back to prompt-frame coordinates with 1-cell margin
+  const sx = fx / gsx, sy = fy / gsy, maxF = md.frame || md.size;
+  const bx0 = Math.max(0, (x0 - 0.5) * sx), by0 = Math.max(0, (y0 - 0.5) * sy);
+  const bx1 = Math.min(maxF, (x1 + 1.5) * sx), by1 = Math.min(maxF, (y1 + 1.5) * sy);
+  const feeds = { ...img.feeds };
+  const want = (name, f32, dims) => {
+    const i = decBox.inputNames.indexOf(name);
+    if (i < 0) return;
+    feeds[name] = isHalf(decBox, i) ? new ort.Tensor("float16", Uint16Array.from(f32, (v) => f16.from(v)), dims) : new ort.Tensor("float32", f32, dims);
+  };
+  want("coords", Float32Array.from([bx0, by0, bx1, by1, 0, 0]), [1, 3, 2]);
+  want("labels", Float32Array.from([2, 3, -1]), [1, 3]);
+  want("mask_input", new Float32Array(65536), [1, 1, 256, 256]);
+  want("has_mask", Float32Array.of(0), [1]);
+  const out = await decBox.run(feeds);
+  const mt = out[decBox.outputNames[0]], T = mt.dims[1];
+  let m = await mt.getData();
+  if (m instanceof Uint16Array) m = Float32Array.from(m, f16.to);
+  for (const t of Object.values(out)) t.dispose?.();
+  const hqLr = Float32Array.from(m.subarray(0, plane));
+  const h = m.subarray((T - 1) * plane, T * plane);
+  for (let i = 0; i < plane; i++) {
+    const v = hqLr[i] + h[i];
+    hqLr[i] = v < -32 ? -32 : v > 32 ? 32 : v;
+  }
+  let inter = 0, uni = 0;
+  for (let i = 0; i < plane; i++) {
+    const a = lr[i] > 0, b = hqLr[i] > 0;
+    if (a && b) inter++;
+    if (a || b) uni++;
+  }
+  if (!uni || inter / uni < 0.75) return null;
+  for (const [px, py, lab] of points) {
+    if (lab !== 1) continue;
+    const gx = Math.min(side - 1, Math.max(0, Math.round((px + 0.5) * gsx - 0.5)));
+    const gy = Math.min(side - 1, Math.max(0, Math.round((py + 0.5) * gsy - 0.5)));
+    if (hqLr[gy * side + gx] <= 0) return null;
+  }
+  return hqLr;
 }
 /** Where document pixel (x + 0.5, y + 0.5) falls on the low-res grid. */
 function gridMap(side) {
@@ -428,21 +548,27 @@ function materializeMask(lr, side, score, t0, tDec, cand = null) {
   const polys = outline(L, w, h, bx, by);
   return { mask: c.transferToImageBitmap(), x: bx, y: by, w, h, polys, score, cand, ms: { dec: tDec - t0, total: performance.now() - t0 } };
 }
-function pickCand({ obj, idx }) {
+async function pickCand({ obj, idx }) {
   if (!img) throw new Error("not ready");
   const c = cands.get(obj);
   if (!c) return { mask: null };
   const i = ((idx % c.masks.length) + c.masks.length) % c.masks.length;
   c.idx = i;
+  const t0 = performance.now();
+  if (decBox && c.hqDone && !c.hqDone[i] && c.points?.length) {
+    c.hqDone[i] = true;
+    const ref = await refineWithHqBox(c.masks[i], c.side, c.points);
+    if (ref) c.masks[i] = ref;
+  }
   const lr = c.masks[i];
   objs.set(obj, lr);
-  const t0 = performance.now();
-  return materializeMask(lr, c.side, c.scores[i], t0, t0, { idx: i, count: c.masks.length });
+  const tDec = performance.now();
+  return materializeMask(lr, c.side, c.scores[i], t0, tDec, { idx: i, count: c.masks.length });
 }
 async function decode({ points = [], box = null, obj = null, multi = false, hover = null }) {
   if (!dec || !img) throw new Error("not ready");
   const t0 = performance.now();
-  const { lr, side, score, cand } = await runDecoder(points, box, obj, multi);
+  const { lr, side, score, cand } = await runDecoder(points, box, obj, multi, !!hover);
   const tDec = performance.now();
   if (hover) {
     const at = sampler(lr, side);

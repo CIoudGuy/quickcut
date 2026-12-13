@@ -1705,6 +1705,23 @@ export function mount(root) {
     const base = alphaOf(sc);
     sc.width = sc.height = 1;
     let shift = 0, soft = 0, seqId = 0, timer = 0, applied = false;
+    const sePast = [], seFuture = [];
+    let seLast = { shift: 0, soft: 0 };
+    const pushSe = () => {
+      if (seLast.shift === shift && seLast.soft === soft) return;
+      sePast.push({ ...seLast });
+      seFuture.length = 0;
+      seLast = { shift, soft };
+    };
+    const setSeState = (s) => {
+      shift = s.shift; soft = s.soft; seLast = { shift, soft };
+      const shIn = el.querySelector('[data-se="shift"]'), soIn = el.querySelector('[data-se="soft"]');
+      if (shIn) { shIn.value = String(shift); syncSlider(shIn); }
+      if (soIn) { soIn.value = String(soft); syncSlider(soIn); }
+      el.querySelector('[data-v="shift"]').textContent = `${shift > 0 ? "+" : ""}${shift} px`;
+      el.querySelector('[data-v="soft"]').textContent = `${soft} px`;
+      previewRun();
+    };
     const el = h(`<section class="ph-pop" role="dialog" aria-label="Selection edge">
       <div class="pop-head"><span class="pop-title">Selection edge</span><button class="ib" type="button" data-se="close" aria-label="Close (Esc)">${icon("x")}</button></div>
       <label class="field-label"><span class="row-between">Expand / contract<span class="v" data-v="shift">0 px</span></span><input class="slider neutral" type="range" min="-50" max="50" step="1" value="0" data-default="0" data-se="shift"></label>
@@ -1738,6 +1755,7 @@ export function mount(root) {
       if (k2 === "shift") { shift = +e.target.value; el.querySelector('[data-v="shift"]').textContent = `${shift > 0 ? "+" : ""}${shift} px`; schedule(); }
       if (k2 === "soft") { soft = +e.target.value; el.querySelector('[data-v="soft"]').textContent = `${soft} px`; schedule(); }
     });
+    el.addEventListener("change", (e) => { if (e.target.dataset.se === "shift" || e.target.dataset.se === "soft") pushSe(); });
     const finish = () => {
       applied = true;
       const next = selection;
@@ -1751,15 +1769,24 @@ export function mount(root) {
       if (!b) return;
       if (b.dataset.se === "close") selEdgeLay?.close();
       else if (b.dataset.se === "reset") {
-        shift = 0; soft = 0;
-        for (const s of el.querySelectorAll(".slider")) { s.value = "0"; syncSlider(s); }
-        el.querySelector('[data-v="shift"]').textContent = "0 px";
-        el.querySelector('[data-v="soft"]').textContent = "0 px";
-        previewRun();
+        if (shift || soft) { pushSe(); setSeState({ shift: 0, soft: 0 }); }
       } else if (b.dataset.se === "apply") finish();
     });
     selEdgeLay = openLayer(el, {
       anchor, width: 280, reopen: false,
+      onUndo: () => {
+        if (seLast.shift !== shift || seLast.soft !== soft) { seFuture.push({ shift, soft }); setSeState(seLast); return true; }
+        if (!sePast.length) return false;
+        seFuture.push({ shift, soft });
+        setSeState(sePast.pop());
+        return true;
+      },
+      onRedo: () => {
+        if (!seFuture.length) return false;
+        sePast.push({ shift, soft });
+        setSeState(seFuture.pop());
+        return true;
+      },
       onClose: () => { clearTimeout(timer); seqId++; selEdgeLay = null; if (!applied) { selection = orig; invalidate(); } },
     });
   }
@@ -1833,6 +1860,15 @@ export function mount(root) {
     const origPreBg = l.preBg, origBgFixed = l.bgFixed;
     const selMask = selection ? selCanvas(origCanvas.width, origCanvas.height, inv(lm(l))) : null;
     let a = { ...DEFAULT_ADJ }, applied = false, holding = false, rafAdj = 0, prevC = null;
+    const adjPast = [], adjFuture = [];
+    let adjLast = { ...DEFAULT_ADJ };
+    const sameAdj = (x, y) => Object.keys(DEFAULT_ADJ).every((k2) => x[k2] === y[k2]);
+    const pushAdj = () => {
+      if (sameAdj(adjLast, a)) return;
+      adjPast.push({ ...adjLast });
+      adjFuture.length = 0;
+      adjLast = { ...a };
+    };
     const dropPrev = () => { if (prevC && prevC !== origCanvas) { prevC.width = prevC.height = 1; } prevC = null; };
     const sliders = [
       ["exposure", "Exposure", -100, 100, 1, ""],
@@ -1873,6 +1909,10 @@ export function mount(root) {
       const k2 = e.target.dataset.aj;
       if (k2 && k2 in a) { a[k2] = +e.target.value; syncUI(); schedule(); }
     });
+    el.addEventListener("change", (e) => {
+      const k2 = e.target.dataset.aj;
+      if (k2 && k2 in a) pushAdj();
+    });
     const finish = () => {
       if (rafAdj) { cancelAnimationFrame(rafAdj); rafAdj = 0; }
       applied = true;
@@ -1900,13 +1940,30 @@ export function mount(root) {
       const act = b.dataset.aj;
       if (act === "close") adjLay?.close();
       else if (act === "apply") finish();
-      else if (act === "reset") { a = { ...DEFAULT_ADJ }; syncUI(); schedule(); }
-      else if (act === "bw") { a = { ...a, saturation: -100 }; syncUI(); schedule(); }
-      else if (act === "inv") { a = { ...a, invert: !a.invert }; syncUI(); schedule(); }
-      else if (act === "auto") { a = autoAdjust(origCanvas); syncUI(); schedule(); }
+      else if (act === "reset") { if (!isIdentity(a)) { pushAdj(); a = { ...DEFAULT_ADJ }; adjLast = { ...a }; syncUI(); schedule(); } }
+      else if (act === "bw") { pushAdj(); a = { ...a, saturation: -100 }; adjLast = { ...a }; syncUI(); schedule(); }
+      else if (act === "inv") { pushAdj(); a = { ...a, invert: !a.invert }; adjLast = { ...a }; syncUI(); schedule(); }
+      else if (act === "auto") { pushAdj(); a = autoAdjust(origCanvas); adjLast = { ...a }; syncUI(); schedule(); }
     });
     adjLay = openLayer(el, {
       anchor: btn("adjust"), width: 300,
+      onUndo: () => {
+        if (!sameAdj(adjLast, a)) { adjFuture.push({ ...a }); a = { ...adjLast }; syncUI(); schedule(); return true; }
+        if (!adjPast.length) return false;
+        adjFuture.push({ ...a });
+        a = adjPast.pop();
+        adjLast = { ...a };
+        syncUI(); schedule();
+        return true;
+      },
+      onRedo: () => {
+        if (!adjFuture.length) return false;
+        adjPast.push({ ...a });
+        a = adjFuture.pop();
+        adjLast = { ...a };
+        syncUI(); schedule();
+        return true;
+      },
       onClose: () => {
         if (rafAdj) { cancelAnimationFrame(rafAdj); rafAdj = 0; }
         dropPrev();
@@ -2990,7 +3047,21 @@ export function mount(root) {
       const [sh, so] = vals();
       setMaskEdges(selLayer(), sh, so).then(() => { endEdit("Edge"); changed(); });
     });
-    const L = openLayer(el, { anchor, width: 300, reopen: false });
+    const syncEdgeSliders = () => {
+      const curL = selLayer();
+      if (!curL?.mask) return;
+      const sh = curL.maskShift || 0, so = curL.maskSoft || 0;
+      const shIn = el.querySelector('[data-e="shift"]'), soIn = el.querySelector('[data-e="soft"]');
+      if (shIn) { shIn.value = String(sh); syncSlider(shIn); }
+      if (soIn) { soIn.value = String(so); syncSlider(soIn); }
+      el.querySelector('[data-v="shift"]').textContent = `${sh} px`;
+      el.querySelector('[data-v="soft"]').textContent = `${so} px`;
+    };
+    const L = openLayer(el, {
+      anchor, width: 300, reopen: false,
+      onUndo: () => { undo(); syncEdgeSliders(); return true; },
+      onRedo: () => { redo(); syncEdgeSliders(); return true; },
+    });
     el.addEventListener("click", (e) => {
       const b = e.target.closest("button[data-e]");
       if (!b) return;
@@ -5546,14 +5617,30 @@ export function mount(root) {
       return;
     }
     // Ctrl+E toggles the export popover (also from its file name field); Enter in it = Download
-    if (!e.defaultPrevented && K.match(e)?.a.id === "export") { e.preventDefault(); openExport(); return; }
-    if (ex.lay && ex.phase === "form" && e.key === "Enter" && !e.defaultPrevented && !e.repeat && !mod(e) && topLayer() === ex.lay) {
-      const t = e.target;
-      // a text field already handles Enter itself (el.onkeydown); other buttons keep their own Enter
-      if (!(t.tagName === "INPUT" && t.type !== "range") && !(t.tagName === "BUTTON" && t.dataset.x) && t.tagName !== "SELECT") { e.preventDefault(); startExport(); }
+    const matched = !e.defaultPrevented ? K.match(e) : null;
+    if (matched?.a.id === "export") { e.preventDefault(); openExport(); return; }
+    const top = topLayer();
+    if (top) {
+      // Allow Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y inside popovers (sliders, Adjust, Edge, Align, etc.) unless typing text
+      if (!e.defaultPrevented && !isTyping(e.target) && (matched?.a.id === "undo" || matched?.a.id === "redo")) {
+        e.preventDefault();
+        const isUndo = matched.a.id === "undo";
+        const handled = isUndo ? top.o?.onUndo?.() : top.o?.onRedo?.();
+        if (!handled) {
+          if (top === adjLay || top === selEdgeLay) top.close();
+          if (isUndo) undo(); else redo();
+        }
+        return;
+      }
+      if (ex.lay && ex.phase === "form" && e.key === "Enter" && !e.defaultPrevented && !e.repeat && !mod(e) && top === ex.lay) {
+        const t = e.target;
+        if (!(t.tagName === "INPUT" && t.type !== "range") && !(t.tagName === "BUTTON" && t.dataset.x) && t.tagName !== "SELECT") { e.preventDefault(); startExport(); }
+      }
       return;
     }
-    if (e.defaultPrevented || topLayer() || isTyping(e.target)) return;
+    if (e.defaultPrevented || isTyping(e.target)) return;
+    // Focused range slider keeps bare Arrow/Home/End/PageUp/PageDown keys for nudging its value
+    if (e.target?.type === "range" && !mod(e) && /^(ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Home|End|PageUp|PageDown)$/.test(e.key)) return;
     K.dispatch(e, () => { if (mod(e)) commitText(); });
   });
   addEventListener("keydown", (e) => { if ((e.key === "Control" || e.key === "Meta") && visible && doc && !crop && !isTyping(e.target) && tool !== "move") setCursor("move"); }, true);

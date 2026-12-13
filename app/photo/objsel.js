@@ -143,8 +143,15 @@ export function createObjSel(api) {
   }
   function setTier(t) {
     if (!tierOk(t)) return false;
+    const changed = S.tierPref !== t;
     S.tierPref = t;
     try { localStorage.setItem("quickcut.photo.osq", t); } catch {}
+    if (changed) {
+      S.hov = null;
+      if (S.w && S.tier && S.tier !== t) end();
+      api.invalidate();
+      if (S.st?.models?.[t]?.cached) warm();
+    }
     return true;
   }
   function askDownload() {
@@ -300,8 +307,8 @@ export function createObjSel(api) {
   }
   async function pumpHover() {
     if (S.hovBusy || busy || !S.hovNext) return;
-    // only once the model is started and the picture encoded (hovering never downloads anything)
-    if (!S.ready) { warm(); return; }
+    // only once the chosen tier/device is started and the picture encoded (hovering never downloads anything)
+    if (!S.ready || S.tier !== pickTier() || S.ep !== epPref()) { warm(); return; }
     const pt = S.hovNext;
     S.hovNext = null;
     S.hovBusy = true;
@@ -320,10 +327,11 @@ export function createObjSel(api) {
   /** Start the model in the background when it is already on this device (no download). */
   let warming = false;
   async function warm() {
-    if (warming || S.ready || busy) return;
+    if (warming || busy) return;
+    if (S.ready && S.tier === pickTier() && S.ep === epPref()) return;
     warming = true;
     try { await ready({ ask: false, quiet: true }); } catch {} finally { warming = false; }
-    if (S.hovNext && S.ready) pumpHover();
+    if (S.hovNext && S.ready && S.tier === pickTier() && S.ep === epPref()) pumpHover();
   }
 
   /** Draw the hover tint and active prompt pins (called from the page's overlay pass with doc -> device-pixel matrix M). */
@@ -380,8 +388,15 @@ export function createObjSel(api) {
    */
   /** The background remover's model started (asks before a download; the title names what needs it). */
   async function bgReady(title, job) {
-    const bg = api.bg, model = bg.model();
+    const bg = api.bg;
+    let model = bg.model();
     const st = await bg.call({ op: "status", model });
+    // When Smart Selector is on Max and the user hasn't picked a custom high-res bg model, prefer BiRefNet 1024
+    // whenever it fits the GPU and is either already cached or 512 isn't cached yet.
+    const hi = st.models?.["birefnet-1024"];
+    if (pickTier() === "max" && model === "birefnet-512" && hi && !hi.unfit && (hi.cached || !st.models?.["birefnet-512"]?.cached)) {
+      model = "birefnet-1024";
+    }
     const m = st.models?.[model];
     if (!m) throw new Error("Not available");
     if (m.bytes && !(await askSubject(m.bytes, title))) return false;
@@ -541,6 +556,7 @@ export function createObjSel(api) {
       const oep = e.target.closest("[data-oep]");
       if (oep) {
         setEpPref(oep.dataset.oep);
+        if (S.w && S.ep && S.ep !== epPref()) end();
         for (const x of el.querySelectorAll("[data-oep]")) x.setAttribute("aria-checked", String(x.dataset.oep === epPref()));
         el.querySelector(".ph-q").innerHTML = tierList(pickTier());
         api.renderProps();

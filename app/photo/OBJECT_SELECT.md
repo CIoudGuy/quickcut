@@ -19,7 +19,7 @@ shapes and undo all work seamlessly. Everything runs in the browser: `objsel.js`
 | Tier | Model | Download | Needs |
 |---|---|---|---|
 | **Fast** | SAM 2.1 tiny (encoder fp16 with 8-bit MatMul weights, decoder fp16) | 55 MB | anything (WebGPU, else CPU) |
-| **Max** | SAM 2.1 large (encoder fp16 + 8-bit MatMul) with two decoders: SAM 2.1 large's for clicks, **SAM-HQ2**'s for a box (HQ-SAM 2 = SAM 2.1 large + an HQ token; its encoder and SAM decoder weights are SAM 2.1 large's, checked tensor by tensor) | 272 MB | WebGPU with 16-bit floats (as High detail) |
+| **Max** | SAM 2.1 large (encoder fp16 + 8-bit MatMul) with **2-pass SAM-HQ2 edge cascade** on both clicks and boxes: SAM 2.1 large's decoder selects the cohesive connected object (preferring whole objects over tiny sub-parts while preserving `Tab` / `1 · 2 · 3` scope cycling), then SAM-HQ2's high-res decoder refines the object's tight bounding box (+15–25 ms, gated on ≥ 0.75 overlap and click preservation). Also tested `onnx-community/sam3-tracker-ONNX` (2026-12): `q4f16`/`q4` 4-bit weights introduced speckles/holes on whole objects vs 8-bit SAM 2.1 large, and `int8` fell back to CPU (`32.8 s` vs `0.23 s`). | 272 MB | WebGPU with 16-bit floats (as High detail) |
 
 Subject and Refine use the background remover's model (BiRefNet, `bg.js`, the quality chosen there; asks
 before its download if it isn't on the device yet).
