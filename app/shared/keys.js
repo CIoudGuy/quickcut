@@ -188,6 +188,7 @@ export function createKeys({ id, title = id, typing } = {}) {
 }
 
 export const globalKeys = createKeys({ id: "global", title: "Global" });
+export const getScope = (id) => scopes.get(id) || null;
 
 function takenBySaved(a, combo) {
   for (const K of scopes.values()) for (const b of K.acts.values()) {

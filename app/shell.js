@@ -10,6 +10,7 @@
 //   }
 import { globalKeys } from "./shared/keys.js";
 import { mod, setBackHandler, isTyping, syncSlider, h, icon, openLayer, topLayer, closeTop, toast } from "./shared/ui.js";
+import { openCommandPalette } from "./shared/cmd.js";
 
 const TOOLS = ["photo", "video", "color"];
 const STORE = "quickcut.tab";
@@ -136,11 +137,45 @@ addEventListener("wheel", (e) => {
   setZoom(zoom + dir * 0.1);
 }, { passive: false });
 
+// ── theme + quick actions (top bar extras, injected so index.html stays clean) ─
+const SUN_ICON = "M8 4.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7zM8 1.5v1.3M8 13.2v1.3M1.5 8h1.3M13.2 8h1.3M3.4 3.4l.9.9M11.7 11.7l.9.9M12.6 3.4l-.9.9M4.3 11.7l-.9.9";
+const MOON_ICON = "M12.6 10.2A5.2 5.2 0 0 1 5.8 3.4a5.2 5.2 0 1 0 6.8 6.8z";
+const CMD_ICON = "M7 2.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9zM10.5 10.5l3 3";
+const isLight = () => document.documentElement.dataset.theme === "light";
+let themeBtn = null;
+function setTheme(light) {
+  const t = light ? "light" : "dark";
+  document.documentElement.dataset.theme = t;
+  try { localStorage.setItem("quickcut.theme", t); } catch {}
+  if (themeBtn) {
+    themeBtn.innerHTML = icon(light ? MOON_ICON : SUN_ICON, 14);
+    themeBtn.title = light ? "Dark theme (Alt T)" : "Light theme (Alt T)";
+    themeBtn.setAttribute("aria-label", themeBtn.title);
+  }
+}
+{
+  const topBar = document.querySelector(".top");
+  const zoomBox = document.querySelector(".zoom");
+  if (topBar && zoomBox) {
+    const left = h(`<div class="top-left"></div>`);
+    zoomBox.before(left);
+    left.append(zoomBox);
+    themeBtn = h(`<button class="top-ic" type="button"></button>`);
+    themeBtn.onclick = () => setTheme(!isLight());
+    const cmdBtn = h(`<button class="top-ic" type="button" aria-label="Quick actions (Ctrl Shift P)" title="Quick actions (Ctrl Shift P)">${icon(CMD_ICON, 14)}</button>`);
+    cmdBtn.onclick = () => openCommandPalette(() => active, () => !!mounted[active]?.hasDoc?.());
+    left.append(themeBtn, cmdBtn);
+    setTheme(isLight());
+  }
+}
+
 // ── keys ────────────────────────────────────────────────────────────────────
 // Global keys live in the shared registry (shared/keys.js) so the ? sheet of every tool lists them
 // in a "Global" group and the user can change them. They also work while a field has the focus.
 const G = globalKeys;
 TOOLS.forEach((t, i) => G.add({ id: `tab.${t}`, label: tabs[t].textContent, group: "Global", keys: `Alt+${i + 1}`, typing: true, run: () => show(t) }));
+G.add({ id: "cmd.open", label: "Quick actions", group: "Global", keys: "Ctrl+Shift+P", typing: true, run: () => openCommandPalette(() => active, () => !!mounted[active]?.hasDoc?.()) });
+G.add({ id: "theme.toggle", label: "Toggle theme", group: "Global", keys: "Alt+T", typing: true, run: () => setTheme(!isLight()) });
 G.add({ id: "zoom.in", label: "Interface +", group: "Global", keys: "Ctrl+=|Ctrl+Shift+=", typing: true, run: () => setZoom(zoom + 0.1) });
 G.add({ id: "zoom.out", label: "Interface −", group: "Global", keys: "Ctrl+-|Ctrl+Shift+-", typing: true, run: () => setZoom(zoom - 0.1) });
 G.add({ id: "zoom.reset", label: "Interface 100%", group: "Global", keys: "Ctrl+0", typing: true, run: () => setZoom(defaultZoom()) });
@@ -159,7 +194,7 @@ addEventListener("keydown", (e) => {
 // Not blocked: typing in fields keeps native editing (Ctrl+A/C/V/X/Z in a text box), and keys the
 // browser reserves anyway (Ctrl+T/W/N, Ctrl+Shift+N/T, Ctrl+Tab) can't be taken by any page.
 const CLAIM = new Set(["e", "s", "o", "p", "d", "g", "j", "h", "k", "u", "b", "i", "m", "y", "a", "f12"]);
-const CLAIM_SHIFT = new Set(["c", "e", "s", "m", "v", "z", "x", "d", "i", "j", "o"]);
+const CLAIM_SHIFT = new Set(["c", "e", "s", "m", "v", "z", "x", "d", "i", "j", "o", "p", "k"]);
 const CLAIM_ALT = new Set(["e", "f", "d"]); // browser menu accelerators on Windows
 addEventListener("keydown", (e) => {
   if (isTyping(e.target)) return;
@@ -190,6 +225,15 @@ for (const s of document.querySelectorAll(".slider")) syncSlider(s);
 show(remembered());
 // a tool can switch tabs (e.g. "pick colours from this photo"): dispatchEvent(new CustomEvent("quickcut:open", {detail: "color"}))
 addEventListener("quickcut:open", (e) => show(e.detail));
+// cross-tool file handoff (Video frame -> Photo, Photo -> Color Picker, etc.)
+addEventListener("quickcut:send", async (e) => {
+  const { tool, files } = e.detail || {};
+  if (!TOOLS.includes(tool) || !files?.length) return;
+  await show(tool);
+  const m = await load(tool);
+  if (tool === "photo" && m?.openImage) m.openImage(files[0]);
+  else handTo(tool, files);
+});
 // a project opened in the other tool (a Video .qcut dropped on Photo, …): that tool opens it
 addEventListener("quickcut:project", async (e) => {
   const { tool, file, handle } = e.detail || {};
@@ -257,10 +301,9 @@ addEventListener("drop", (e) => {
 
 // ── service worker (a speed-up only: repeat visits and offline use; nothing depends on it) ──
 // Registered after the page has loaded and gone idle so it never competes with the first visit.
-// If a newer version takes over while the page is open, say so quietly; nothing reloads by itself.
+// Updates are silent: a refresh simply loads the newest version (sw.js serves the server's current files
+// whenever online); there is no "reload" notice and nothing reloads by itself.
 if ("serviceWorker" in navigator && window.isSecureContext) {
-  const hadController = !!navigator.serviceWorker.controller;
-  if (hadController) navigator.serviceWorker.addEventListener("controllerchange", () => toast("Updated. Reload to get the latest.", { info: true, ms: 6000 }));
   const reg = () => {
     const c = navigator.connection;
     if (c?.saveData) return;

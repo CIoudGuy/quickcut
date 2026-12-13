@@ -104,7 +104,8 @@
 .qv-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .qv-pop .row-between .v { white-space: nowrap; }
 .qv-menu { gap: 2px !important; padding: 6px !important; }
-.qv-menu button { height: var(--ctl); padding: 0 10px; border: 0; border-radius: var(--r-md); background: transparent; color: var(--tx-1); font: 400 13px var(--mono); text-align: left; }
+.qv-menu button { display: flex; align-items: center; gap: 8px; height: var(--ctl); padding: 0 10px; border: 0; border-radius: var(--r-md); background: transparent; color: var(--tx-1); font: 500 13px var(--font); text-align: left; white-space: nowrap; }
+.qv-menu button .k { margin-left: auto; padding-left: 12px; }
 .qv-menu button:hover, .qv-menu button[aria-checked="true"] { background: var(--bg-3); }
 .qv-menu button[aria-checked="true"] { color: var(--acc-text); }
 @media (max-width: 599px) {

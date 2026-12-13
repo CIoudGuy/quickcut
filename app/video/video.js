@@ -8,11 +8,11 @@
 // - The file is probed, its key frames decoded into small thumbnails and its audio turned into
 //   waveform peaks in a worker (worker.js + qc-wasm), progressively; nothing waits on them.
 // - The timeline is one canvas, redrawn only when something changed (one rAF per change).
-// - Exports run in their own worker: Instant (lossless, FilmCraft's cutter in wasm) or Exact
+// - Exports run in their own worker: Instant (lossless cutter in wasm) or Exact
 //   (WebCodecs re-encode).
 import {
   icon, h, $, esc, isPhone, isTouch, fmtBytes, fmtTime, baseName, openLayer, closeLayer, topLayer, toast,
-  pickFiles, intake, recents, renderRecents, thumbOf, download, mod, session, renderResume, syncSlider, resetSlider, makeMovable, groupBar, doneCard, fmtAgo,
+  pickFiles, intake, recents, renderRecents, thumbOf, download, copyImage, mod, session, renderResume, syncSlider, resetSlider, makeMovable, groupBar, doneCard, fmtAgo,
   recentId,
 } from "../shared/ui.js";
 import * as qcut from "../shared/qcut.js";
@@ -41,6 +41,9 @@ const MIN_SPEED = 0.1, MAX_SPEED = 100, MUTE_ABOVE = 16;
 // a speedometer (the piece panel)
 const SPEED_ICON = "M2.5 11.5a5.5 5.5 0 1 1 11 0M8 11.5l2.8-3.3M4.6 8.2l.9.6M8 6v1M11.4 8.2l-.9.6";
 const MAGNET = "M3.5 2.5h3v5.5a1.5 1.5 0 0 0 3 0V2.5h3V8a4.5 4.5 0 0 1-9 0zM3.5 5.5h3M9.5 5.5h3";
+const CAM_ICON = "M2.5 5h2.2l1.1-1.5h4.4L11.3 5h2.2v7.5h-11zM8 7a2 2 0 1 0 0 4 2 2 0 1 0 0-4z";
+const TRIM_L = "M3.5 2.5v11M6.5 8h7M9.5 5l-3 3 3 3";
+const TRIM_R = "M12.5 2.5v11M2.5 8h7M6.5 5l3 3-3 3";
 /** "1.37", "137%", "2x", "2×" → speed, clamped to 0.1–100; null when unreadable. */
 function parseSpeed(v) {
   let t = String(v).trim().toLowerCase().replace(",", ".");
@@ -79,7 +82,15 @@ const SHORTCUTS = [
   ["slower", ["["], "Playback", "Slower"],
   ["faster", ["]"], "Playback", "Faster"],
   ["split", ["S", "Ctrl+K", "Ctrl+B"], "Edit", "Split"],
+  ["trimStart", ["Q"], "Edit", "Trim start to playhead"],
+  ["trimEnd", ["W"], "Edit", "Trim end to playhead"],
+  ["trimIn", ["I"], "Edit", "Drop before playhead"],
+  ["trimOut", ["O"], "Edit", "Drop after playhead"],
+  ["dupPiece", ["Ctrl+D"], "Edit", "Duplicate piece"],
   ["delete", ["Delete", "Backspace", "Shift+Delete"], "Edit", "Delete"],
+  ["grabFrame", ["F"], "Edit", "Save frame PNG"],
+  ["copyFrame", ["Ctrl+Shift+C"], "Edit", "Copy frame"],
+  ["frameToPhoto", ["Shift+P"], "Edit", "Open frame in Photo"],
   ["selectAll", ["Ctrl+A"], "Edit", "Select all"],
   ["deselect", ["Esc"], "Edit", "Deselect"],
   ["undo", ["Ctrl+Z"], "Edit", "Undo"],
@@ -166,6 +177,7 @@ export function mount(root) {
       <button class="ib" data-a="fwd1" aria-label="Next frame (${kl("nextFrame")})" title="Next frame (${kl("nextFrame")})">${icon("stepFwd")}</button>
       <span class="qv-time">00:00.00 <span>/ 00:00.00</span></span>
       <span class="spacer"></span>
+      <button class="btn-g qv-frame" data-a="frameMenu" aria-haspopup="menu" aria-expanded="false" title="Grab frame (${kl("grabFrame")})">${icon(CAM_ICON)}<span class="desk-only">Frame</span></button>
       <button class="btn-g qv-loop" data-a="loop" aria-pressed="true" aria-label="Loop (${kl("loop")})" title="Loop (${kl("loop")})">${icon("loop")}<span class="desk-only">Loop</span></button>
       <button class="ib desk-only" data-a="mute" aria-label="Mute (${kl("mute")})" title="Mute (${kl("mute")})">${icon("vol")}</button>
     </div>
@@ -174,6 +186,8 @@ export function mount(root) {
       <div class="qv-tlbar" role="toolbar" aria-label="Timeline actions">
         <span class="grp">
           <button class="btn-g" data-a="split" title="Split (${kl("split")})">${icon("razor")}Split<span class="kbd">${kl("split")}</span></button>
+          <button class="ib" data-a="trimStart" aria-label="Trim start (${kl("trimStart")})" title="Trim start (${kl("trimStart")})">${icon(TRIM_L)}</button>
+          <button class="ib" data-a="trimEnd" aria-label="Trim end (${kl("trimEnd")})" title="Trim end (${kl("trimEnd")})">${icon(TRIM_R)}</button>
           <button class="btn-g" data-a="delete" title="Delete (${kl("delete")})">${icon("trash")}Delete<span class="kbd">${kl("delete")}</span></button>
         </span>
         <span class="grp phone-only">
@@ -715,6 +729,102 @@ export function mount(root) {
     changed();
     tl = clamp(t0, L.inT, L.outT);
     seekTl(tl, true);
+  }
+  /** Trim start (side="start", Q) or end (side="end", W) of the piece under the playhead. */
+  function trimPiece(side, all = false) {
+    if (!doc) return;
+    const s = segAt(tl);
+    if (!s.p) return;
+    const f = doc.fps || 30, src = Math.round(srcAt(tl) * f) / f;
+    const idx = P.indexOf(s.p);
+    if (side === "start") {
+      if (src - s.p.start < 1e-4 && (!all || idx === 0)) { toast("Already at start", { info: true }); return; }
+      if (s.p.end - src < minLen() - 1e-6) { toast("Too close to end", { info: true }); return; }
+      commit(all ? "Drop before playhead" : "Trim start");
+      s.p.start = src;
+      if (all && idx > 0) P.splice(0, idx);
+      selIds = [s.p.id];
+      pause();
+      changed();
+      const ns = segOf(s.p);
+      tl = ns ? ns.t0 : L.inT;
+      seekTl(tl, true);
+    } else {
+      if (s.p.end - src < 1e-4 && (!all || idx === P.length - 1)) { toast("Already at end", { info: true }); return; }
+      if (src - s.p.start < minLen() - 1e-6) { toast("Too close to start", { info: true }); return; }
+      commit(all ? "Drop after playhead" : "Trim end");
+      s.p.end = src;
+      if (all && idx < P.length - 1) P.splice(idx + 1);
+      selIds = [s.p.id];
+      pause();
+      changed();
+      const ns = segOf(s.p);
+      tl = ns ? Math.max(L.inT, ns.t1 - 0.5 / f) : L.outT;
+      seekTl(tl, true);
+    }
+  }
+  function dupPiece() {
+    if (!doc) return;
+    const ps = selected();
+    const list = ps.length ? ps : segAt(tl).p ? [segAt(tl).p] : [];
+    if (!list.length) return;
+    commit(list.length > 1 ? "Duplicate pieces" : "Duplicate piece");
+    const lastIdx = Math.max(...list.map((p) => P.indexOf(p)));
+    const copies = list.map((p) => ({ ...p, id: nextId++ }));
+    P.splice(lastIdx + 1, 0, ...copies);
+    selIds = copies.map((p) => p.id);
+    anchorId = copies[0].id;
+    changed();
+  }
+  /** Render the current preview frame (respecting active crop & rotate) to a PNG Blob. */
+  async function captureFrameBlob() {
+    if (!doc) return null;
+    const v = vA();
+    if (!v || v.readyState < 2 || !v.videoWidth || !v.videoHeight) { toast("Frame not ready", { info: true }); return null; }
+    const c = cropping || C;
+    const M = c.M, turned = M[0] === 0;
+    const Wd = v.videoWidth, Hd = v.videoHeight, Wo = turned ? Hd : Wd, Ho = turned ? Wd : Hd;
+    const r = c.rect || { x: 0, y: 0, w: 1, h: 1 };
+    const cw = Math.max(1, Math.round(r.w * Wo)), ch = Math.max(1, Math.round(r.h * Ho));
+    const cvOut = new OffscreenCanvas(cw, ch), cg = cvOut.getContext("2d");
+    // Draw transformed full video shifted by the crop origin
+    cg.translate(Wo / 2 - r.x * Wo, Ho / 2 - r.y * Ho);
+    cg.transform(M[0], M[2], M[1], M[3], 0, 0);
+    cg.drawImage(v, -Wd / 2, -Hd / 2, Wd, Hd);
+    const blob = await cvOut.convertToBlob({ type: "image/png" });
+    cvOut.width = cvOut.height = 1;
+    const stamp = fmtTime(tl).replace(/[:.]/g, "-");
+    return { blob, name: `${baseName(doc.name)}_${stamp}.png` };
+  }
+  async function grabFrame(mode = "save") {
+    const res = await captureFrameBlob();
+    if (!res) return;
+    if (mode === "copy") {
+      toast((await copyImage(res.blob)) ? "Frame copied" : "Couldn't copy", { bad: false });
+    } else if (mode === "photo" || mode === "color") {
+      const file = new File([res.blob], res.name, { type: "image/png" });
+      dispatchEvent(new CustomEvent("quickcut:send", { detail: { tool: mode, files: [file] } }));
+    } else {
+      download(res.blob, res.name);
+      toast(`Saved ${res.name}`, { info: true });
+    }
+  }
+  function openFrameMenu(anchor) {
+    if (!doc) return;
+    const el = h(`<div class="qv-menu" role="menu" aria-label="Grab frame">
+      <button type="button" role="menuitem" data-fm="photo">Open in Photo<span class="kbd k">${kl("frameToPhoto")}</span></button>
+      <button type="button" role="menuitem" data-fm="copy">Copy PNG<span class="kbd k">${kl("copyFrame")}</span></button>
+      <button type="button" role="menuitem" data-fm="save">Save PNG<span class="kbd k">${kl("grabFrame")}</span></button>
+      <button type="button" role="menuitem" data-fm="color">Open in Color Picker</button>
+    </div>`);
+    const lay = openLayer(el, { anchor, width: 224, reopen: false });
+    if (lay.toggledOff) return;
+    el.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-fm]");
+      if (!b) return;
+      closeLayer(lay, { remember: false });
+      grabFrame(b.dataset.fm);
+    });
   }
 
   // ── preview: layout of the frame ─────────────────────────────────────────
@@ -2556,7 +2666,10 @@ export function mount(root) {
       case "fwd1": step(1); break;
       case "loop": toggleLoop(); break;
       case "mute": toggleMute(); break;
+      case "frameMenu": openFrameMenu(b); break;
       case "split": split(); break;
+      case "trimStart": trimPiece("start", false); break;
+      case "trimEnd": trimPiece("end", false); break;
       case "delete": del(); break;
       case "svSheet": pieceDock.openSheet(); renderSV(); break;
       case "zout": setPps(pps / 1.25, clamp(xOf(tl), 0, W)); break;
@@ -2596,7 +2709,15 @@ export function mount(root) {
     home: () => { pause(); seekTl(L.inT, true); follow(); },
     end: () => { pause(); seekTl(L.outT - 0.5 / doc.fps, true); follow(); },
     split: () => split(),
+    trimStart: () => trimPiece("start", false),
+    trimEnd: () => trimPiece("end", false),
+    trimIn: () => trimPiece("start", true),
+    trimOut: () => trimPiece("end", true),
+    dupPiece: () => dupPiece(),
     delete: () => del(),
+    grabFrame: () => grabFrame("save"),
+    copyFrame: () => grabFrame("copy"),
+    frameToPhoto: () => grabFrame("photo"),
     selectAll: () => { selIds = P.map((p) => p.id); changed(); },
     deselect: () => { if (!selIds.length) return false; selIds = []; changed(); },
     slower: () => nudgeSpeed(-1),
@@ -2650,7 +2771,7 @@ export function mount(root) {
   addEventListener("pointerdown", (e) => { if (justOpened && !e.target.closest?.('[data-a="undo"]')) clearJustOpened(); }, true);
   addEventListener("wheel", () => clearJustOpened(), { capture: true, passive: true });
   // labels built by hand follow the user's keys
-  const KACT = { undo: "undo", redo: "redo", crop: "crop", export: "export", play: "play", back1: "prevFrame", fwd1: "nextFrame", loop: "loop", mute: "mute", split: "split", delete: "delete", snap: "snap", zout: "zoomOut", zin: "zoomIn", fit: "zoomFit", keys: "keys" };
+  const KACT = { undo: "undo", redo: "redo", crop: "crop", export: "export", play: "play", back1: "prevFrame", fwd1: "nextFrame", loop: "loop", mute: "mute", frameMenu: "grabFrame", split: "split", trimStart: "trimStart", trimEnd: "trimEnd", delete: "delete", snap: "snap", zout: "zoomOut", zin: "zoomIn", fit: "zoomFit", keys: "keys" };
   for (const [a, id] of Object.entries(KACT)) for (const el of ed.querySelectorAll(`[data-a="${a}"]`)) { el.dataset.kact = id; for (const kb of el.querySelectorAll(".kbd")) kb.dataset.kact = id; }
   const keyLabels = () => K.refresh(ed);
   K.onChange(keyLabels);
@@ -2695,6 +2816,7 @@ export function mount(root) {
   // ── tool contract ────────────────────────────────────────────────────────
   return {
     openProject: (file, handle) => openAny(file, handle),
+    hasDoc: () => !!doc && !ed.hidden,
     show() { active = true; measure(); if (ed.hidden) showRecents(); },
     hide() { active = false; stopReverse(); pause(); hideHover(); },
     back() { if (cropping) { leaveCrop(false); return true; } return false; },

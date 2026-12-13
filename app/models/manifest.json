@@ -81,6 +81,59 @@
     "upscale-max/model_f16.onnx.002",
     "upscale-max/model_f16.onnx.003"
    ]
+  },
+  "objsel-fast-enc": {
+   "file": "objsel-sam2.1-tiny/encoder.onnx",
+   "size": 42193456,
+   "sha256": "d274b32b8045cfa6c1382500049643d23964db1fe0088ffd7f05fa4a2ede2fa4",
+   "parts": [
+    "objsel-sam2.1-tiny/encoder.onnx.000",
+    "objsel-sam2.1-tiny/encoder.onnx.001",
+    "objsel-sam2.1-tiny/encoder.onnx.002"
+   ]
+  },
+  "objsel-fast-dec": {
+   "file": "objsel-sam2.1-tiny/decoder.onnx",
+   "size": 12481641,
+   "sha256": "4d32f55bd2f3602fd46e52263e4534e84bb817ff57be16f18b0531be23a0f040",
+   "parts": [
+    "objsel-sam2.1-tiny/decoder.onnx.000"
+   ]
+  },
+  "objsel-max-enc": {
+   "file": "objsel-sam2.1-large/encoder.onnx",
+   "size": 246679016,
+   "sha256": "0b2c53de720204f5f0b9ab33f25b05abcfbca4a3745711fb4c2dac8c49deaec6",
+   "parts": [
+    "objsel-sam2.1-large/encoder.onnx.000",
+    "objsel-sam2.1-large/encoder.onnx.001",
+    "objsel-sam2.1-large/encoder.onnx.002",
+    "objsel-sam2.1-large/encoder.onnx.003",
+    "objsel-sam2.1-large/encoder.onnx.004",
+    "objsel-sam2.1-large/encoder.onnx.005",
+    "objsel-sam2.1-large/encoder.onnx.006",
+    "objsel-sam2.1-large/encoder.onnx.007",
+    "objsel-sam2.1-large/encoder.onnx.008",
+    "objsel-sam2.1-large/encoder.onnx.009",
+    "objsel-sam2.1-large/encoder.onnx.010",
+    "objsel-sam2.1-large/encoder.onnx.011"
+   ]
+  },
+  "objsel-max-dec": {
+   "file": "objsel-sam2.1-large/decoder.onnx",
+   "size": 12481529,
+   "sha256": "2debb633408e10cbdbb65ca042542716a5d995ad90a4b6feb8929494c81f185a",
+   "parts": [
+    "objsel-sam2.1-large/decoder.onnx.000"
+   ]
+  },
+  "objsel-max-box": {
+   "file": "objsel-sam2.1-large/decoder_box.onnx",
+   "size": 12841356,
+   "sha256": "2d55c90babf2e05ed1f6fad9465e25a5d9f3332ddb19ab1289eff63aedca856e",
+   "parts": [
+    "objsel-sam2.1-large/decoder_box.onnx.000"
+   ]
   }
  },
  "models": {
@@ -127,6 +180,60 @@
     "overlap": 16,
     "gpu": true
    }
+  }
+ },
+ "objsel": {
+  "fast": {
+   "name": "SAM 2.1 tiny (8-bit)",
+   "license": "Apache-2.0",
+   "files": [
+    "objsel-fast-enc",
+    "objsel-fast-dec"
+   ],
+   "family": "sam2",
+   "size": 1024,
+   "resize": "square",
+   "mean": [
+    0.485,
+    0.456,
+    0.406
+   ],
+   "std": [
+    0.229,
+    0.224,
+    0.225
+   ],
+   "stability": [
+    0.05,
+    0.98
+   ]
+  },
+  "max": {
+   "name": "SAM 2.1 large + SAM-HQ2 box decoder (8-bit)",
+   "license": "Apache-2.0",
+   "files": [
+    "objsel-max-enc",
+    "objsel-max-dec",
+    "objsel-max-box"
+   ],
+   "family": "sam2",
+   "size": 1024,
+   "resize": "square",
+   "mean": [
+    0.485,
+    0.456,
+    0.406
+   ],
+   "std": [
+    0.229,
+    0.224,
+    0.225
+   ],
+   "stability": [
+    0.05,
+    0.98
+   ],
+   "gpu": true
   }
  }
 }

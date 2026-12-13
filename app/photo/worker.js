@@ -1,6 +1,6 @@
 // QuickCut Photo worker: decoding and full-size export run here so the page never freezes.
 import { composite, tree, buffers, sniff, fitScale, mul, T, S, scaleOf, reduced } from "./engine.js";
-import { deriveMask, alphaToImageData } from "./maskops.js";
+import { deriveMask, alphaToImageData, alphaOutline } from "./maskops.js";
 
 let doc = null; // {ver, w, h, layers: [{src: ImageBitmap, parent, ...}], groups, nodes (the tree)}
 const buf = buffers();
@@ -22,6 +22,15 @@ onmessage = async (e) => {
       const strip = Math.max(1, Math.floor(4e6 / m.w));
       for (let y = 0; y < m.h; y += strip) { const sh = Math.min(strip, m.h - y); g.putImageData(alphaToImageData(a, m.w, m.h, 0, y, m.w, sh), 0, y); }
       return post(m.id, { bitmap: c.transferToImageBitmap() });
+    }
+    if (m.op === "modifySel") {
+      const a = deriveMask(m.base, m.w, m.h, m.shift, m.soft);
+      const o = alphaOutline(a, m.w, m.h, m.ox || 0, m.oy || 0, 1);
+      if (!o.box) return post(m.id, { empty: true });
+      const b = o.box, c = new OffscreenCanvas(b.w, b.h), g = c.getContext("2d");
+      const strip = Math.max(1, Math.floor(4e6 / b.w));
+      for (let y = 0; y < b.h; y += strip) { const sh = Math.min(strip, b.h - y); g.putImageData(alphaToImageData(a, m.w, m.h, b.lx, b.ly + y, b.w, sh), 0, y); }
+      return post(m.id, { bitmap: c.transferToImageBitmap(), x: b.x, y: b.y, w: b.w, h: b.h, polys: o.polys }, [o.polys.buffer]);
     }
     if (m.op === "encode") {
       // one layer for the saved session: photos as WebP (small; alpha kept), painted layers as PNG

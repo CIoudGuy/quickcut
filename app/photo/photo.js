@@ -11,6 +11,8 @@ import { createKeys, baseKey } from "../shared/keys.js";
 import { composite, tree, buffers, mul, T, S, R, ap, inv, scaleOf, reduced, BLENDS, BLEND_MENU, PASS, canvasLimit, fitScale, I } from "./engine.js";
 import { deriveMask, alphaToImageData } from "./maskops.js";
 import { createUpscale } from "./upscale-ui.js";
+import { createObjSel, OBJ_ICON } from "./objsel.js";
+import { DEFAULT_ADJ, isIdentity, renderAdjusted, autoAdjust } from "./adjust.js";
 
 const cssHref = new URL("./photo.css", import.meta.url).href;
 if (!document.querySelector(`link[href="${cssHref}"]`)) document.head.append(h(`<link rel="stylesheet" href="${cssHref}">`));
@@ -29,6 +31,16 @@ const PI = {
   selAdd: "M2.5 5.5h7v7h-7zM11.5 1.5v5M9 4h5",
   selSub: "M2.5 5.5h7v7h-7zM9 4h5",
   selInt: "M2.5 2.5h7v7h-7zM6.5 6.5h7v7h-7z",
+  adjust: "M2.5 4.5h11M2.5 8h11M2.5 11.5h11M5.5 3v3M10.5 6.5v3M6.5 10v3",
+  align: "M8 2v12M4.5 4.5h7v2.5h-7zM3 9h10v2.5H3z",
+  alL: "M2.5 2v12M5 4.5h6v2.5H5zM5 9h8.5v2.5H5z",
+  alCH: "M8 2v12M4.5 4.5h7v2.5h-7zM3 9h10v2.5H3z",
+  alR: "M13.5 2v12M5 4.5h6v2.5H5zM2.5 9H11v2.5H2.5z",
+  alT: "M2 2.5h12M4.5 5h2.5v6H4.5zM9 5h2.5v8.5H9z",
+  alCV: "M2 8h12M4.5 4.5h2.5v7H4.5zM9 3h2.5v10H9z",
+  alB: "M2 13.5h12M4.5 5h2.5v6H4.5zM9 2.5h2.5V11H9z",
+  trim: "M4.5 4.5h7v7h-7zM1.5 4.5h3M1.5 11.5h3M11.5 4.5h3M11.5 11.5h3M4.5 1.5v3M11.5 1.5v3M4.5 11.5v3M11.5 11.5v3",
+  backdrop: "M2.5 2.5h11v11h-11zM8 2.5v11M2.5 8h11",
 };
 const ACCEPT = "image/*,.heic,.heif,.avif,.qcut";
 const TYPES = [{ description: "Images", accept: { "image/*": [".jpg", ".jpeg", ".png", ".webp", ".avif", ".gif", ".bmp", ".heic", ".heif"], [qcut.MIME]: [qcut.EXT] } }];
@@ -46,7 +58,13 @@ const TOOLS = [
 const K = createKeys({ id: "photo", title: "Photo" });
 const ASPECTS = [["Free", 0], ["1:1", 1], ["4:5", 4 / 5], ["16:9", 16 / 9], ["9:16", 9 / 16], ["Original", -1]];
 const FORMATS = { png: ["PNG", "image/png", "png"], jpeg: ["JPG", "image/jpeg", "jpg"], webp: ["WebP", "image/webp", "webp"] };
-const SHAPES = [["rect", "Rectangle", "select"], ["ellipse", "Ellipse", PI.ellipse], ["lasso", "Lasso", PI.lasso]];
+// Feature-detect native AVIF canvas encoding once on load (zero extra bytes when unsupported)
+try {
+  new OffscreenCanvas(2, 2).convertToBlob({ type: "image/avif", quality: 0.8 }).then((b) => {
+    if (b?.type === "image/avif") FORMATS.avif = ["AVIF", "image/avif", "avif"];
+  }).catch(() => {});
+} catch {}
+const SHAPES = [["rect", "Rectangle", "select"], ["ellipse", "Ellipse", PI.ellipse], ["lasso", "Lasso", PI.lasso], ["object", "Object", OBJ_ICON]];
 const FONT_ASC = 0.96875, FONT_DESC = 0.2421875; // Inter metrics, so canvas text sits where the editor's text is
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 // always give the canvas its 2D context: createImageBitmap() fails on a context-less OffscreenCanvas
@@ -113,6 +131,7 @@ export function mount(root) {
       <button class="ib" type="button" data-a="redo" data-kact="redo" aria-label="Redo" title="Redo">${icon("redo")}</button>
       <span class="sep"></span>
       <span class="file"><span class="n"></span><span class="m"></span></span>
+      <button class="btn-g" type="button" data-a="adjust" data-kact="adjust" aria-haspopup="dialog" aria-expanded="false" aria-label="Adjust" title="Adjust">${icon(PI.adjust)}<span class="desk-only">Adjust</span></button>
       <button class="btn-g" type="button" data-a="resize" aria-haspopup="dialog" aria-expanded="false" aria-label="Size" title="Size">${icon("resize")}<span class="desk-only">Size</span></button>
       <button class="btn-g phone-only" type="button" data-a="crop-cancel" hidden>Cancel</button>
       <button class="btn-p phone-only" type="button" data-a="crop-apply" hidden>Apply</button>
@@ -131,7 +150,7 @@ export function mount(root) {
         <div class="ly-body"><div class="ly-list" role="list"></div><div class="ly-foot"></div></div>
       </section>
       <button class="ph-layers-btn float" type="button" aria-expanded="false">${icon("layers")}Layers<span class="n"></span></button>
-      <div class="ph-zoom float"><button class="zv" type="button" data-kact="zoom100" title="Zoom to 100%">100%</button><button class="zf" type="button" data-kact="fit" aria-label="Fit" title="Fit">${icon("fit", 14)}</button><button class="zk desk-only" type="button" data-kact="sheet" aria-label="Shortcuts" title="Shortcuts">?</button></div>
+      <div class="ph-zoom float"><button class="zv" type="button" data-kact="zoom100" title="Zoom to 100%">100%</button><button class="zf" type="button" data-kact="fit" aria-label="Fit" title="Fit">${icon("fit", 14)}</button><button class="zb" type="button" data-kact="backdrop" aria-label="Backdrop" title="Backdrop">${icon(PI.backdrop, 14)}</button><button class="zk desk-only" type="button" data-kact="sheet" aria-label="Shortcuts" title="Shortcuts">?</button></div>
     </main>
   </div>
 </div>`;
@@ -167,6 +186,17 @@ export function mount(root) {
   const optsOf = (t) => (t === "brush" ? brush : t === "mask" ? maskBrush : eraser);
   const textOpts = { size: 120, color: "#FFFFFF", weight: 600, align: "left", font: "Inter", italic: false, ps: null, style: "Semibold" };
   let selection = null, crop = null, stroke = null, gesture = null, pinch = null, editing = null, picked = null;
+  let stageBg = "checker", compareOrig = false;
+  try { const sb = localStorage.getItem("quickcut.photo.backdrop"); if (sb === "dark" || sb === "light") stageBg = sb; } catch {}
+  const captureOrig = () => {
+    if (!doc || doc._orig) return;
+    const s = Math.min(1, 1920 / Math.max(doc.w, doc.h));
+    const c = blank(doc.w * s, doc.h * s), b = buffers();
+    b.size(c.width, c.height);
+    composite(c.getContext("2d"), tree(drawList(false), doc.groups), S(c.width / doc.w, c.height / doc.h), b);
+    b.drop();
+    doc._orig = c;
+  };
   const pointers = new Map();
   let space = false, hover = null, seq = 1;
   const vb = buffers();
@@ -451,6 +481,7 @@ export function mount(root) {
   }
   /** Run `fn` (which changes the document) as one undo step. */
   function record(label, fn) {
+    captureOrig();
     commitPending();
     const before = snap();
     if (fn() === false) return false;
@@ -462,7 +493,7 @@ export function mount(root) {
     return true;
   }
   // continuous edits (sliders, dragging, typing): begin once, end when the gesture ends
-  function beginEdit() { if (!pendingBefore) pendingBefore = snap(); }
+  function beginEdit() { captureOrig(); if (!pendingBefore) pendingBefore = snap(); }
   function endEdit(label) {
     if (!pendingBefore || !doc) return;
     const before = pendingBefore;
@@ -490,6 +521,7 @@ export function mount(root) {
   }
   /** Change pixels of one layer inside rectangle `r` (layer coordinates) as one undo step. */
   function pixelEdit(layer, r, label, fn) {
+    captureOrig();
     const c = layer.canvas;
     const x0 = clamp(Math.floor(r.x), 0, c.width), y0 = clamp(Math.floor(r.y), 0, c.height);
     const x1 = clamp(Math.ceil(r.x + r.w), 0, c.width), y1 = clamp(Math.ceil(r.y + r.h), 0, c.height);
@@ -714,7 +746,10 @@ export function mount(root) {
       v.setTransform(M[0], M[1], M[2], M[3], M[4], M[5]);
       v.beginPath(); v.rect(0, 0, doc.w, doc.h); v.clip();
       const mv = maskView();
-      if (mv) {
+      if (compareOrig && doc._orig && !crop) {
+        v.imageSmoothingEnabled = view.z * k < 1.99;
+        v.drawImage(doc._orig, 0, 0, doc.w, doc.h);
+      } else if (mv) {
         v.fillStyle = "#000000";
         v.fillRect(0, 0, doc.w, doc.h);
         const md = maskDraw(mv);
@@ -737,7 +772,7 @@ export function mount(root) {
     ctx.save();
     ctx.shadowColor = light ? "rgba(0,0,0,0.08)" : "rgba(255,255,255,0.06)";
     ctx.shadowBlur = 24 * k;
-    ctx.fillStyle = rb.view === "color" && !crop ? rb.viewColor : checker();
+    ctx.fillStyle = rb.view === "color" && !crop ? rb.viewColor : stageBg === "dark" ? "#0E0E0F" : stageBg === "light" ? "#FFFFFF" : checker();
     ctx.fill(edge);
     ctx.restore();
     ctx.drawImage(vctx.canvas, 0, 0);
@@ -745,6 +780,12 @@ export function mount(root) {
     ctx.strokeStyle = light ? "rgba(0,0,0,0.12)" : "rgba(255,255,255,0.10)";
     ctx.stroke(edge);
     overlays(M);
+    if (compareOrig && doc._orig && !crop) {
+      chip.textContent = "Original";
+      chip.style.left = `${rect.width / 2}px`;
+      chip.style.top = "60px";
+      chip.hidden = false;
+    }
     const t1 = performance.now();
     stats.frame.push(t1 - t0);
     if (stats.frame.length > 240) stats.frame.shift();
@@ -758,6 +799,7 @@ export function mount(root) {
     chip.hidden = true;
     drawAnts(M);
     drawBox();
+    if (!gesture) os.draw(ctx, M, acc); // the object under the cursor (Select tool, Object)
     if (gesture?.draft) drawDraft(gesture.draft, M);
     const mq = gesture?.marquee;
     if (mq) {
@@ -941,7 +983,7 @@ export function mount(root) {
       return;
     }
     // double-click / double-tap toggles fit ↔ 100% (with tools where a click doesn't paint or type)
-    const tapOk = !crop && (tool === "move" || tool === "select" || tool === "eyedrop");
+    const tapOk = !crop && (tool === "move" || (tool === "select" && selShape !== "object") || tool === "eyedrop"); // (Object: quick clicks are add / remove)
     if (tapOk && lastTap && e.timeStamp - lastTap.t < 320 && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 24 * zf) {
       lastTap = null;
       const top = tool === "move" ? layersAt(...toDoc(p))[0] : null;
@@ -974,7 +1016,7 @@ export function mount(root) {
     hover = e.pointerType === "touch" ? null : p;
     if (lastTap && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) > 6 * zf) lastTap = null; // a drag isn't a tap
     if (gesture) { lastInput = e.timeStamp; gesture.move?.(p, e); }
-    else hoverCursor(p);
+    else { hoverCursor(p); if (e.pointerType !== "touch") os.hover(p); }
     if (isPaint()) invalidate();
   });
   const up = (e) => {
@@ -989,7 +1031,7 @@ export function mount(root) {
   };
   cv.addEventListener("pointerup", up);
   cv.addEventListener("pointercancel", up);
-  cv.addEventListener("pointerleave", () => { if (!gesture) { hover = null; invalidate(); } });
+  cv.addEventListener("pointerleave", () => { if (!gesture) { hover = null; os.hover(null); invalidate(); } });
   // The "layers here" menu is for a deliberate right-click with the Move tool. Not while painting,
   // selecting or typing, not for a pen's side button or a long press (those also send "contextmenu"),
   // not with another button down or right after a drag or stroke ended (a slip of the hand).
@@ -1046,7 +1088,7 @@ export function mount(root) {
     if (!crop && mod(e)) return moveGesture(p, e, true); // Ctrl/Cmd+drag: move the layer under the cursor from any tool
     switch (crop ? "crop" : tool) {
       case "move": return moveGesture(p, e);
-      case "select": return selectGesture(p, e);
+      case "select": return selShape === "object" ? os.gesture(p, e) : selectGesture(p, e);
       case "crop": return cropGesture(p);
       case "brush": if (e.altKey) { pick(p, true); return null; } return strokeGesture(p, e);
       case "eraser": return strokeGesture(p, e);
@@ -1355,8 +1397,10 @@ export function mount(root) {
   // or a combination {kind: "set", parts: [{op: add|sub|int, s}]} built with Shift (add), Alt
   // (subtract), Shift+Alt (intersect) or the mode switch in the Select bar. Operations rasterise it
   // (canvas compositing on the GPU) only over the area they touch.
-  const isShape = (s) => s.kind === "rect" || s.kind === "ellipse" || s.kind === "lasso";
+  // (AI object selection adds {kind: "px", x, y, w, h, c, path}: a soft mask of its box and its outline, objsel.js)
+  const isShape = (s) => s.kind === "rect" || s.kind === "ellipse" || s.kind === "lasso" || s.kind === "px";
   function shapePath(s) {
+    if (s.kind === "px") return s.path;
     const p = new Path2D();
     if (s.kind === "rect") p.rect(s.x, s.y, s.w, s.h);
     else if (s.kind === "ellipse") p.ellipse(s.x + s.w / 2, s.y + s.h / 2, Math.abs(s.w / 2), Math.abs(s.h / 2), 0, 0, Math.PI * 2);
@@ -1378,6 +1422,7 @@ export function mount(root) {
    */
   function selDraw(g, s, gco = "source-over") {
     const A = g.getTransform();
+    if (s.kind === "px") { g.globalCompositeOperation = gco; g.imageSmoothingEnabled = true; g.drawImage(s.c, s.x, s.y, s.w, s.h); g.globalCompositeOperation = "source-over"; return; }
     if (isShape(s)) { g.globalCompositeOperation = gco; g.fillStyle = "#FFFFFF"; g.fill(shapePath(s)); g.globalCompositeOperation = "source-over"; return; }
     // a compound shape: build it in its own buffer, then apply that with `gco`
     const t = new OffscreenCanvas(g.canvas.width, g.canvas.height).getContext("2d");
@@ -1418,6 +1463,7 @@ export function mount(root) {
   function selBounds(s) {
     if (s.kind === "inv") return { x: 0, y: 0, w: doc.w, h: doc.h };
     if (s.kind === "rect" || s.kind === "ellipse") return { x: Math.min(s.x, s.x + s.w), y: Math.min(s.y, s.y + s.h), w: Math.abs(s.w), h: Math.abs(s.h) };
+    if (s.kind === "px") return { x: s.x, y: s.y, w: s.w, h: s.h };
     if (s.kind === "lasso") {
       let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
       for (const [x, y] of s.pts) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
@@ -1447,6 +1493,24 @@ export function mount(root) {
   /** Touch-only devices have no Shift/Alt: there the Select bar keeps a mode switch (on desktop a remembered mode would be invisible). */
   const noMods = () => matchMedia("(hover: none) and (pointer: coarse)").matches;
   const opOf = (e) => (e.shiftKey && e.altKey ? "int" : e.shiftKey ? "add" : e.altKey ? "sub" : noMods() ? selMode : "new");
+  // AI object selection (Select tool, Object shape): its result is a {kind: "px"} shape, applied like any other
+  const os = createObjSel({
+    stage, toDoc, combine, opOf, invalidate, renderProps: () => renderProps(),
+    doc: () => doc, selection: () => selection, setSelection, selCanvas, selBounds,
+    active: () => !!doc && !crop && tool === "select" && selShape === "object",
+    ver: () => `${hi}/${hist.length}/${doc?.sel || 0}`,
+    // Subject uses the background remover's model (its worker, its chosen quality and GPU/CPU choice)
+    bg: { call: (msg, transfer, onProgress) => call("bg", msg, transfer, onProgress), model: () => MODEL_OF[pickQuality()], ep: () => bgEp() },
+    flat: (s, mode = "all") => {
+      const c = blank(doc.w * s, doc.h * s), b = buffers();
+      b.size(c.width, c.height);
+      const sl = mode === "layer" ? selLayer() : null;
+      const list = sl ? [asDraw(sl, { parent: null, opacity: 1, blend: "normal", visible: true, clip: false })] : drawList(false);
+      composite(c.getContext("2d"), sl ? list : tree(list, doc.groups), S(c.width / doc.w, c.height / doc.h), b);
+      b.drop();
+      return c;
+    },
+  });
   function selectGesture(p, e) {
     const targets = snapTargets(null);
     const kind = selShape, before = selection, op = before ? opOf(e) : "new";
@@ -1548,6 +1612,336 @@ export function mount(root) {
     const c = maskedCopy(l), g = c.getContext("2d");
     applySel(g, inv(lm(l)));
     addLayer(newLayer({ name: nextName(), kind: "image", canvas: c, x: l.x, y: l.y, ...tfOf(l) }), "Copy to new layer");
+  }
+  function cutToLayer() {
+    if (!selection) return;
+    const l = selLayer();
+    if (!l) return;
+    record("Cut to new layer", () => {
+      const cutC = maskedCopy(l);
+      applySel(cutC.getContext("2d"), inv(lm(l)));
+      const rest = copyCanvas(l.canvas);
+      applySel(rest.getContext("2d"), inv(lm(l)), true);
+      l.canvas = rest;
+      delete l.preBg; delete l.bgFixed;
+      if (l.kind === "text") { l.kind = "image"; delete l.text; }
+      const nl = newLayer({ name: nextName(), kind: "image", canvas: cutC, x: l.x, y: l.y, ...tfOf(l) });
+      const at = slot();
+      nl.parent = at.parent;
+      doc.layers.splice(at.at, 0, nl);
+      doc.sel = nl.id;
+      multi.clear();
+    });
+    selection = null;
+    renderProps();
+    invalidate(true);
+  }
+  /** Turn the current selection into a non-destructive layer mask on the active layer. */
+  function selectionToMask() {
+    if (!selection) return;
+    const l = selLayer();
+    if (!l) { toast("Select a layer", { info: true }); return; }
+    const W = l.canvas.width, H = l.canvas.height;
+    const sc = selCanvas(W, H, inv(lm(l)));
+    const a = alphaOf(sc);
+    sc.width = sc.height = 1;
+    record("Mask from selection", () => {
+      let base;
+      if (l.mask && l.maskOn) {
+        const prev = alphaOf(l.mask);
+        base = new Uint8Array(W * H);
+        for (let i = 0; i < base.length; i++) base[i] = Math.round((prev[i] * a[i]) / 255);
+      } else base = a;
+      const c = blank(W, H);
+      putAlpha(c, base, W, H);
+      Object.assign(l, { mask: c, maskBase: base, maskOn: true, maskShift: 0, maskSoft: 0 });
+    });
+    selection = null;
+    renderProps();
+    invalidate(true);
+  }
+  /** Fill the active selection (or whole active layer) with a solid hex color. */
+  function fillSelection(color) {
+    const l = selLayer();
+    if (!l) { toast("Select a layer", { info: true }); return; }
+    if (l.kind === "text") { askRasterize(l, "Fill"); return; }
+    const W = l.canvas.width, H = l.canvas.height;
+    if (!selection) {
+      pixelEdit(l, { x: 0, y: 0, w: W, h: H }, "Fill", (g, rr) => {
+        g.setTransform(1, 0, 0, 1, 0, 0);
+        g.fillStyle = color;
+        g.fillRect(rr.x, rr.y, rr.w, rr.h);
+      });
+      return;
+    }
+    const Li = inv(lm(l)), sb = selBounds(selection);
+    const pts = [[sb.x, sb.y], [sb.x + sb.w, sb.y], [sb.x, sb.y + sb.h], [sb.x + sb.w, sb.y + sb.h]].map(([x, y]) => ap(Li, x, y));
+    const bx = Math.min(...pts.map((v) => v[0])), by = Math.min(...pts.map((v) => v[1]));
+    pixelEdit(l, { x: bx - 1, y: by - 1, w: Math.max(...pts.map((v) => v[0])) - bx + 2, h: Math.max(...pts.map((v) => v[1])) - by + 2 }, "Fill selection", (g, rr) => {
+      const m = selCanvas(rr.w, rr.h, mul(T(-rr.x, -rr.y), Li));
+      const f = new OffscreenCanvas(rr.w, rr.h), fg = f.getContext("2d");
+      fg.fillStyle = color;
+      fg.fillRect(0, 0, rr.w, rr.h);
+      fg.globalCompositeOperation = "destination-in";
+      fg.drawImage(m, 0, 0);
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.globalCompositeOperation = "source-over";
+      g.drawImage(f, rr.x, rr.y);
+      m.width = m.height = f.width = f.height = 1;
+    });
+  }
+  let selEdgeLay = null;
+  function openSelEdge(anchor) {
+    if (!selection || !doc) return;
+    if (selEdgeLay) { selEdgeLay.close(); return; }
+    const orig = selection;
+    const sb = selBounds(orig);
+    if (!sb || sb.w < 1 || sb.h < 1) return;
+    const PAD = 56;
+    const ox = Math.max(0, Math.floor(sb.x - PAD)), oy = Math.max(0, Math.floor(sb.y - PAD));
+    const x1 = Math.min(doc.w, Math.ceil(sb.x + sb.w + PAD)), y1 = Math.min(doc.h, Math.ceil(sb.y + sb.h + PAD));
+    const bw = Math.max(1, x1 - ox), bh = Math.max(1, y1 - oy);
+    const sc = selCanvas(bw, bh, T(-ox, -oy), orig);
+    const base = alphaOf(sc);
+    sc.width = sc.height = 1;
+    let shift = 0, soft = 0, seqId = 0, timer = 0, applied = false;
+    const el = h(`<section class="ph-pop" role="dialog" aria-label="Selection edge">
+      <div class="pop-head"><span class="pop-title">Selection edge</span><button class="ib" type="button" data-se="close" aria-label="Close (Esc)">${icon("x")}</button></div>
+      <label class="field-label"><span class="row-between">Expand / contract<span class="v" data-v="shift">0 px</span></span><input class="slider neutral" type="range" min="-50" max="50" step="1" value="0" data-default="0" data-se="shift"></label>
+      <label class="field-label"><span class="row-between">Feather<span class="v" data-v="soft">0 px</span></span><input class="slider" type="range" min="0" max="50" step="1" value="0" data-default="0" data-se="soft"></label>
+      <div class="row-between"><button class="btn-g" type="button" data-se="reset">Reset</button><button class="btn-p" type="button" data-se="apply">Apply<span class="kbd desk-only">↵</span></button></div>
+    </section>`);
+    for (const s of el.querySelectorAll(".slider")) syncSlider(s);
+    const previewRun = async () => {
+      const my = ++seqId;
+      if (!shift && !soft) { selection = orig; invalidate(); return; }
+      try {
+        const r = await call("msk", { op: "modifySel", base: base.slice(), w: bw, h: bh, ox, oy, shift, soft });
+        if (my !== seqId || !selEdgeLay) { r.bitmap?.close?.(); return; }
+        if (r.empty) { selection = null; invalidate(); return; }
+        const c = blank(r.w, r.h);
+        c.getContext("2d").drawImage(r.bitmap, 0, 0);
+        r.bitmap.close();
+        const path = new Path2D(), P = r.polys;
+        for (let i = 0; i < P.length;) {
+          const n = P[i++];
+          for (let j = 0; j < n; j++, i += 2) j ? path.lineTo(P[i], P[i + 1]) : path.moveTo(P[i], P[i + 1]);
+          path.closePath();
+        }
+        selection = { kind: "px", x: r.x, y: r.y, w: r.w, h: r.h, c, path };
+        invalidate();
+      } catch {}
+    };
+    const schedule = () => { clearTimeout(timer); timer = setTimeout(previewRun, 45); };
+    el.addEventListener("input", (e) => {
+      const k2 = e.target.dataset.se;
+      if (k2 === "shift") { shift = +e.target.value; el.querySelector('[data-v="shift"]').textContent = `${shift > 0 ? "+" : ""}${shift} px`; schedule(); }
+      if (k2 === "soft") { soft = +e.target.value; el.querySelector('[data-v="soft"]').textContent = `${soft} px`; schedule(); }
+    });
+    const finish = () => {
+      applied = true;
+      const next = selection;
+      selection = orig;
+      selEdgeLay?.close();
+      if (next !== orig) setSelection(next, "Selection edge");
+    };
+    el.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); finish(); } });
+    el.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-se]");
+      if (!b) return;
+      if (b.dataset.se === "close") selEdgeLay?.close();
+      else if (b.dataset.se === "reset") {
+        shift = 0; soft = 0;
+        for (const s of el.querySelectorAll(".slider")) { s.value = "0"; syncSlider(s); }
+        el.querySelector('[data-v="shift"]').textContent = "0 px";
+        el.querySelector('[data-v="soft"]').textContent = "0 px";
+        previewRun();
+      } else if (b.dataset.se === "apply") finish();
+    });
+    selEdgeLay = openLayer(el, {
+      anchor, width: 280, reopen: false,
+      onClose: () => { clearTimeout(timer); seqId++; selEdgeLay = null; if (!applied) { selection = orig; invalidate(); } },
+    });
+  }
+  /** Align selected layer(s) to canvas (1 node) or to each other (2+ nodes). */
+  function alignLayers(dir) {
+    const nodes = selNodes();
+    if (!nodes.length || !doc) return;
+    const target = nodes.length > 1 ? unionBox(nodes.flatMap(layersOf)) : { x: 0, y: 0, w: doc.w, h: doc.h };
+    record("Align", () => {
+      for (const n of nodes) {
+        const ls = layersOf(n), b = unionBox(ls);
+        let dx = 0, dy = 0;
+        if (dir === "l") dx = target.x - b.x;
+        else if (dir === "ch") dx = (target.x + target.w / 2) - (b.x + b.w / 2);
+        else if (dir === "r") dx = (target.x + target.w) - (b.x + b.w);
+        else if (dir === "t") dy = target.y - b.y;
+        else if (dir === "cv") dy = (target.y + target.h / 2) - (b.y + b.h / 2);
+        else if (dir === "b") dy = (target.y + target.h) - (b.y + b.h);
+        if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) continue;
+        for (const l of ls) { l.x += dx; l.y += dy; }
+      }
+    });
+  }
+  function openAlignMenu(anchor) {
+    const items = [["l", "Align left", PI.alL], ["ch", "Center horizontally", PI.alCH], ["r", "Align right", PI.alR], ["t", "Align top", PI.alT], ["cv", "Center vertically", PI.alCV], ["b", "Align bottom", PI.alB]];
+    const el = h(`<div class="ph-pop ph-alignpop" role="dialog" aria-label="Align"><div class="ph-align-grid">${items.map(([id, t, ic]) => `<button class="ib" type="button" data-al="${id}" aria-label="${t}" title="${t}">${icon(ic)}</button>`).join("")}</div></div>`);
+    const lay = openLayer(el, { anchor, width: 224, reopen: false });
+    if (lay.toggledOff) return;
+    el.addEventListener("click", (e) => { const b = e.target.closest("[data-al]"); if (b) alignLayers(b.dataset.al); });
+  }
+  /** Crop the canvas tightly to non-transparent pixels across all visible layers. */
+  function trimTransparent() {
+    if (!doc) return;
+    if (crop) applyCrop();
+    const flat = flatCanvas(doc.layers.map((l) => asDraw(l)));
+    const W = flat.width, H = flat.height, g = flat.getContext("2d", { willReadFrequently: true });
+    let x0 = W, y0 = H, x1 = -1, y1 = -1;
+    const strip = Math.max(1, Math.min(H, Math.floor(4e6 / W)));
+    for (let ys = 0; ys < H; ys += strip) {
+      const sh = Math.min(strip, H - ys), d = g.getImageData(0, ys, W, sh).data;
+      for (let yy = 0; yy < sh; yy++) {
+        const y = ys + yy, row = yy * W * 4;
+        for (let x = 0; x < W; x++) if (d[row + x * 4 + 3] > 0) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+      }
+    }
+    flat.width = flat.height = 1;
+    if (x1 < 0) { toast("Canvas is empty", { info: true }); return; }
+    const nw = x1 - x0 + 1, nh = y1 - y0 + 1;
+    if (x0 === 0 && y0 === 0 && nw === doc.w && nh === doc.h) { toast("Already trimmed", { info: true }); return; }
+    const oldW = doc.w, oldH = doc.h;
+    record("Trim transparent", () => {
+      xformDoc(T(-x0, -y0), nw, nh);
+      doc.crop = null;
+      doc.note = "cropped";
+    });
+    selection = null;
+    keepCentre(oldW, oldH, nw, nh);
+    invalidate(true);
+    toast(`Trimmed to ${nw} × ${nh} px`, { info: true });
+  }
+  let adjLay = null;
+  function openAdjust() {
+    if (!doc || crop) return;
+    if (adjLay) { adjLay.close(); return; }
+    commitText();
+    commitPending();
+    const l = selLayer();
+    if (!l) { toast("Select a layer", { info: true }); return; }
+    if (l.kind === "text") { askRasterize(l, "Adjust"); return; }
+    const origCanvas = l.canvas;
+    const origPreBg = l.preBg, origBgFixed = l.bgFixed;
+    const selMask = selection ? selCanvas(origCanvas.width, origCanvas.height, inv(lm(l))) : null;
+    let a = { ...DEFAULT_ADJ }, applied = false, holding = false, rafAdj = 0, prevC = null;
+    const dropPrev = () => { if (prevC && prevC !== origCanvas) { prevC.width = prevC.height = 1; } prevC = null; };
+    const sliders = [
+      ["exposure", "Exposure", -100, 100, 1, ""],
+      ["contrast", "Contrast", -100, 100, 1, ""],
+      ["saturation", "Saturation", -100, 100, 1, ""],
+      ["temp", "Temperature", -100, 100, 1, ""],
+      ["hue", "Hue", -180, 180, 1, "°"],
+      ["blur", "Blur", 0, 40, 0.5, " px"],
+    ];
+    const el = h(`<section class="ph-pop ph-adj" role="dialog" aria-label="Adjust">
+      <div class="pop-head"><span class="pop-title">Adjust${selection ? `<span class="pop-sub">Selection</span>` : ""}</span><button class="ib" type="button" data-aj="close" aria-label="Close (Esc)">${icon("x")}</button></div>
+      <div class="ph-adj-pre"><button class="btn-2 sm" type="button" data-aj="auto">Auto</button><button class="btn-2 sm" type="button" data-aj="bw">B&amp;W</button><button class="btn-2 sm" type="button" data-aj="inv" aria-pressed="false">Invert</button><button class="btn-g sm" type="button" data-aj="reset">Reset</button></div>
+      ${sliders.map(([id, lab, min, max, step, u]) => `<label class="field-label"><span class="row-between">${lab}<span class="v" data-v="${id}">0${u}</span></span><input class="slider${min < 0 ? " neutral" : ""}" type="range" min="${min}" max="${max}" step="${step}" value="0" data-default="0" data-aj="${id}"></label>`).join("")}
+      <div class="row-between"><button class="btn-g sm" type="button" data-aj="compare" title="Hold to compare">Compare</button><button class="btn-p" type="button" data-aj="apply" autofocus>Apply<span class="kbd desk-only">↵</span></button></div>
+    </section>`);
+    const syncUI = () => {
+      for (const [id, , , , , u] of sliders) {
+        const inp = el.querySelector(`input[data-aj="${id}"]`);
+        if (inp) { inp.value = String(a[id]); syncSlider(inp); }
+        const out = el.querySelector(`[data-v="${id}"]`);
+        if (out) out.textContent = `${a[id] > 0 && id !== "blur" ? "+" : ""}${a[id]}${u}`;
+      }
+      el.querySelector('[data-aj="inv"]')?.setAttribute("aria-pressed", String(a.invert));
+    };
+    const renderPreview = () => {
+      rafAdj = 0;
+      if (!adjLay) return;
+      if (holding || isIdentity(a)) { dropPrev(); l.canvas = origCanvas; invalidate(true); return; }
+      const next = renderAdjusted(origCanvas, a, selMask);
+      dropPrev();
+      prevC = next;
+      l.canvas = next;
+      invalidate(true);
+    };
+    const schedule = () => { if (!rafAdj) rafAdj = requestAnimationFrame(renderPreview); };
+    syncUI();
+    el.addEventListener("input", (e) => {
+      const k2 = e.target.dataset.aj;
+      if (k2 && k2 in a) { a[k2] = +e.target.value; syncUI(); schedule(); }
+    });
+    const finish = () => {
+      if (rafAdj) { cancelAnimationFrame(rafAdj); rafAdj = 0; }
+      applied = true;
+      const finalCanvas = isIdentity(a) ? origCanvas : (prevC || renderAdjusted(origCanvas, a, selMask));
+      prevC = null;
+      l.canvas = origCanvas;
+      adjLay?.close();
+      if (finalCanvas !== origCanvas) {
+        record("Adjust", () => {
+          l.canvas = finalCanvas;
+          delete l.preBg; delete l.bgFixed;
+        });
+      }
+    };
+    const cmp = el.querySelector('[data-aj="compare"]');
+    cmp.addEventListener("pointerdown", () => { holding = true; renderPreview(); });
+    const endHold = () => { if (holding) { holding = false; renderPreview(); } };
+    cmp.addEventListener("pointerup", endHold);
+    cmp.addEventListener("pointerleave", endHold);
+    cmp.addEventListener("pointercancel", endHold);
+    el.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); finish(); } });
+    el.addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-aj]");
+      if (!b) return;
+      const act = b.dataset.aj;
+      if (act === "close") adjLay?.close();
+      else if (act === "apply") finish();
+      else if (act === "reset") { a = { ...DEFAULT_ADJ }; syncUI(); schedule(); }
+      else if (act === "bw") { a = { ...a, saturation: -100 }; syncUI(); schedule(); }
+      else if (act === "inv") { a = { ...a, invert: !a.invert }; syncUI(); schedule(); }
+      else if (act === "auto") { a = autoAdjust(origCanvas); syncUI(); schedule(); }
+    });
+    adjLay = openLayer(el, {
+      anchor: btn("adjust"), width: 300,
+      onClose: () => {
+        if (rafAdj) { cancelAnimationFrame(rafAdj); rafAdj = 0; }
+        dropPrev();
+        if (selMask) selMask.width = selMask.height = 1;
+        adjLay = null;
+        if (!applied) { l.canvas = origCanvas; l.preBg = origPreBg; l.bgFixed = origBgFixed; invalidate(true); }
+      },
+    });
+  }
+  function cycleBackdrop() {
+    const order = ["checker", "dark", "light"];
+    stageBg = order[(order.indexOf(stageBg) + 1) % order.length];
+    try { localStorage.setItem("quickcut.photo.backdrop", stageBg); } catch {}
+    const lbl = { checker: "Checkerboard", dark: "Dark backdrop", light: "Light backdrop" }[stageBg];
+    const zb = q(".zb");
+    if (zb) { zb.setAttribute("aria-pressed", String(stageBg !== "checker")); zb.title = K.tip(lbl, "backdrop"); }
+    invalidate(true);
+    toast(lbl, { info: true, ms: 900 });
+  }
+  async function quickExport() {
+    if (!doc) return;
+    commitText();
+    if (crop) applyCrop();
+    if (!ex.name) ex.name = defaultName();
+    await startExport();
+  }
+  async function sendToColor() {
+    if (!doc) return;
+    commitText();
+    if (crop) applyCrop();
+    const flat = flatCanvas(doc.layers.map((l) => asDraw(l)));
+    const blob = await flat.convertToBlob({ type: "image/png" });
+    flat.width = flat.height = 1;
+    const file = new File([blob], `${baseName(doc.name)}.png`, { type: "image/png" });
+    dispatchEvent(new CustomEvent("quickcut:send", { detail: { tool: "color", files: [file] } }));
   }
 
   // ── crop, rotate, flip, straighten ────────────────────────────────────────
@@ -3623,16 +4017,20 @@ export function mount(root) {
     } else if (mode === "move") {
       const l = selNode();
       html = l ? `<span class="grp"><span class="lname">${l.group ? `<span class="lthumb fd">${icon("folder", 16)}</span>` : l.kind === "text" ? `<span class="tg lthumb" style="display:inline-flex;align-items:center;justify-content:center;background:#3A3A3E;color:#fff;font:600 11px var(--font)">T</span>` : `<canvas class="lthumb"></canvas>`}<span>${l.kind === "text" && !l.named ? "Text layer" : esc(l.name)}</span></span></span>
-        <span class="grp">${snapBtn()}</span>
+        <span class="grp">${snapBtn()}<button class="ib" type="button" data-p="align" aria-haspopup="dialog" aria-expanded="false" aria-label="Align" title="Align">${icon(PI.align)}</button></span>
         ${!l.group && !plain(l) ? `<span class="grp" role="group" aria-label="Transform">${tfLabel(l)}<button class="btn-g" type="button" data-p="tfreset" title="Reset transform">Reset</button><button class="btn-g" type="button" data-p="raster" title="Rasterize">Rasterize</button></span>` : ""}
         ${l.kind && l.kind !== "text" ? `<span class="grp end">${l.mask ? `<button class="btn-2" type="button" data-p="refine" title="${K.tip("Refine mask", "mask")}">${icon(PI.mask)}Refine mask</button>` : `<span class="ph-split"><button class="btn-2" type="button" data-p="rmbg" title="${K.tip("Remove background", "removeBg")}">${icon(PI.cutout)}Remove background</button><button class="btn-2 ph-caret" type="button" data-p="bgmenu" aria-haspopup="dialog" aria-label="AI model" title="AI model">${icon("chev")}</button></span>`}</span>` : ""}`
         : "";
     } else if (mode === "select") {
       html = `${noMods() ? `<span class="grp"><div class="seg ph-selmode" role="radiogroup" aria-label="Selection mode">${SEL_OPS.map(([id, label]) => `<button type="button" role="radio" data-sm="${id}" aria-checked="${selMode === id}" aria-label="${label}" title="${label}">${icon(PI[{ new: "selNew", add: "selAdd", sub: "selSub", int: "selInt" }[id]], 16)}</button>`).join("")}</div></span>` : ""}
+        ${selShape === "object" ? os.props() : ""}
         <span class="grp"><button class="btn-g" type="button" data-p="all" title="${K.tip("Select all", "selectAll")}">All</button>
         <button class="btn-g" type="button" data-p="desel" title="${K.tip("Deselect", "deselect")}" ${selection ? "" : "disabled"}>Deselect</button>
-        <button class="btn-g" type="button" data-p="inv" title="${K.tip("Invert", "invert")}" ${selection ? "" : "disabled"}>Invert</button></span>
-        <span class="grp"><button class="btn-g" type="button" data-p="tolayer" title="${K.tip("Copy to layer", "duplicate")}" ${selection ? "" : "disabled"}>Copy to layer</button>
+        <button class="btn-g" type="button" data-p="inv" title="${K.tip("Invert", "invert")}" ${selection ? "" : "disabled"}>Invert</button>
+        <button class="btn-g" type="button" data-p="seledge" aria-haspopup="dialog" title="Expand, contract or feather" ${selection ? "" : "disabled"}>Edge</button></span>
+        <span class="grp"><button class="btn-g" type="button" data-p="selmask" title="${K.tip("Mask from selection", "selMask")}" ${selection ? "" : "disabled"}>Mask</button>
+        <button class="btn-g" type="button" data-p="tolayer" title="${K.tip("Copy to layer", "duplicate")}" ${selection ? "" : "disabled"}>Copy</button>
+        <button class="btn-g" type="button" data-p="cutlayer" title="${K.tip("Cut to layer", "cutLayer")}" ${selection ? "" : "disabled"}>Cut</button>
         <button class="btn-g" type="button" data-p="clear" title="${K.tip("Clear", "delete")}" ${selection ? "" : "disabled"}>Clear</button></span>`;
     } else if (mode === "mask") {
       const l = selLayer(), has = !!l?.mask, o = maskBrush;
@@ -3663,7 +4061,8 @@ export function mount(root) {
     } else if (mode === "eyedrop") {
       const c = picked || brush.color;
       html = `<span class="grp"><span class="ph-pick"><span class="ph-swatch" style="background:${c}"></span><span class="hex">${c}</span></span></span>
-        <span class="grp"><button class="btn-g" type="button" data-p="copyhex" title="Copy">${icon("copy")}Copy</button></span>
+        <span class="grp"><button class="btn-g" type="button" data-p="copyhex" title="Copy">${icon("copy")}Copy</button>
+        <button class="btn-g" type="button" data-p="tocolor" title="Open in Color Picker">${icon("palette")}Palette</button></span>
 `;
     }
     props.innerHTML = html;
@@ -3706,6 +4105,7 @@ export function mount(root) {
     btn("export").classList.toggle("btn-p", !on);
     btn("export").classList.toggle("btn-2", on);
     btn("export").hidden = on && isPhone();
+    btn("adjust").hidden = on;
     btn("resize").hidden = on;
     renderTools();
     renderProps();
@@ -3717,12 +4117,14 @@ export function mount(root) {
     if (b.dataset.aspect && crop) return applyPreset(b.dataset.aspect);
     if (b.dataset.shape) { selShape = b.dataset.shape; renderTools(); renderProps(); return; }
     if (b.dataset.sm) { selMode = b.dataset.sm; renderProps(); setCursor(); savePrefs(); return; }
+    if (b.dataset.os) return os.onClick(b);
     if (b.dataset.mb) { maskBrush.mode = b.dataset.mb; renderProps(); savePrefs(); return; }
     if (b.dataset.bv) { setBgView(b.dataset.bv); return; }
     if (b.dataset.weight) { setTextProp("weight", +b.dataset.weight); renderProps(); return; }
     if (b.dataset.align) { setTextProp("align", b.dataset.align); renderProps(); return; }
     switch (b.dataset.p) {
       case "snap": return toggleSnap();
+      case "align": return openAlignMenu(b);
       case "rmbg": return removeBackground();
       case "bgmenu": return openBgMenu(b);
       case "refine": return setTool("mask");
@@ -3742,10 +4144,14 @@ export function mount(root) {
       case "all": return selectAll();
       case "desel": return deselect();
       case "inv": return invertSelection();
+      case "seledge": return openSelEdge(b);
+      case "selmask": return selectionToMask();
       case "maskinv": return invertMask(selLayer());
       case "tolayer": return copyToLayer();
+      case "cutlayer": return cutToLayer();
       case "clear": return clearSelected();
       case "copyhex": copyText(picked || brush.color).then((ok) => toast(ok ? `Copied ${picked || brush.color}` : "Couldn't copy", { bad: !ok })); return;
+      case "tocolor": return sendToColor();
     }
   });
   for (const pp of ppAll) pp.addEventListener("input", (e) => {
@@ -3914,8 +4320,8 @@ export function mount(root) {
     const el = h(`<div class="ph-menu" role="menu" aria-label="Selection shape"></div>`);
     let lay = null;
     for (const [id, label, d] of SHAPES) {
-      const b = h(`<button type="button" role="menuitemradio" aria-checked="${selShape === id}">${icon(d, 16)}${label}<span class="kbd k">${K.label({ rect: "marquee", ellipse: "ellipse", lasso: "lasso" }[id])}</span></button>`);
-      b.onclick = () => { selShape = id; if (id !== "lasso") marquee = id; lay.close(); renderTools(); renderProps(); savePrefs(); };
+      const b = h(`<button type="button" role="menuitemradio" aria-checked="${selShape === id}">${icon(d, 16)}${label}<span class="kbd k">${K.label({ rect: "marquee", ellipse: "ellipse", lasso: "lasso", object: "objsel" }[id])}</span></button>`);
+      b.onclick = () => { selShape = id; if (id === "rect" || id === "ellipse") marquee = id; lay.close(); renderTools(); renderProps(); savePrefs(); };
       el.append(b);
     }
     lay = openLayer(el, { anchor, width: 180, reopen: false });
@@ -4002,6 +4408,7 @@ export function mount(root) {
         <button class="ib" type="button" data-r="lock" aria-pressed="true" aria-label="Keep aspect ratio" title="Keep aspect ratio">${icon("link")}</button>
         <label class="field"><span class="unit">H</span><input type="text" inputmode="numeric" data-r="h" aria-label="Height"><span class="unit">px</span></label></div>
       <label class="field"><input type="text" inputmode="decimal" data-r="pct" aria-label="Percent"><span class="unit">%</span></label>
+      <button class="btn-2 big" type="button" data-r="trim" hidden>${icon(PI.trim)}Trim transparent</button>
       <button class="btn-p big" type="button" data-r="apply" autofocus>Apply<span class="kbd">↵</span></button>
       </div>
     </section>`);
@@ -4013,6 +4420,7 @@ export function mount(root) {
       if (except !== "h") f("h").value = Math.round(st.h);
       if (except !== "pct") f("pct").value = +((st.w / doc.w) * 100).toFixed(1);
       f("lock").setAttribute("aria-pressed", String(st.lock));
+      f("trim").hidden = st.mode !== "canvas";
       for (const b of el.querySelectorAll("[data-m]")) b.setAttribute("aria-checked", String(b.dataset.m === st.mode));
       el.querySelector(".ph-rs").hidden = st.mode === "up";
       if (up.el.hidden !== (st.mode !== "up")) { up.el.hidden = st.mode !== "up"; if (st.mode === "up") up.show(); }
@@ -4039,6 +4447,7 @@ export function mount(root) {
       if (!b) return;
       if (b.dataset.m) { st.mode = b.dataset.m; try { localStorage.setItem("quickcut.photo.sizemode", st.mode); } catch {} sync(); }
       if (b.dataset.r === "lock") { st.lock = !st.lock; if (st.lock) st.h = (st.w * doc.h) / doc.w; sync(); }
+      if (b.dataset.r === "trim") { resizeLay?.close(); trimTransparent(); }
       if (b.dataset.r === "apply") apply();
       if (b.dataset.r === "close") resizeLay?.close();
     });
@@ -4421,8 +4830,10 @@ export function mount(root) {
     return false;
   }
   /** The view state saved with a document. */
+  const hasPx = (s) => !!s && (s.kind === "px" || hasPx(s.inner) || !!s.parts?.some((p) => hasPx(p.s)));
   const uiNow = () => ({
-    collapsed: [...collapsed], multi: [...multi], selection, tool: crop ? "crop" : tool, selShape, view: { ...view }, brush: { ...brush }, eraser: { ...eraser }, textOpts: { ...textOpts },
+    // (an AI object selection holds a mask image: not saved with the project)
+    collapsed: [...collapsed], multi: [...multi], selection: hasPx(selection) ? null : selection, tool: crop ? "crop" : tool, selShape, view: { ...view }, brush: { ...brush }, eraser: { ...eraser }, textOpts: { ...textOpts },
     crop: crop ? { ...crop, rect: { ...crop.rect }, base: { ...crop.base } } : null,
   });
   /**
@@ -4868,9 +5279,11 @@ export function mount(root) {
   q(".actions").addEventListener("click", (e) => {
     const b = e.target.closest("[data-a]");
     if (!b) return;
-    ({ undo, redo, resize: openResize, export: openExport, "crop-cancel": cancelCrop, "crop-apply": applyCrop })[b.dataset.a]?.();
+    ({ undo, redo, adjust: openAdjust, resize: openResize, export: openExport, "crop-cancel": cancelCrop, "crop-apply": applyCrop })[b.dataset.a]?.();
   });
   q(".zf").addEventListener("click", () => fit());
+  q(".zb").addEventListener("click", () => cycleBackdrop());
+  if (stageBg !== "checker") q(".zb").setAttribute("aria-pressed", "true");
   q(".zk").addEventListener("click", () => K.openSheet());
   zoomV.addEventListener("click", () => {
     if (Math.abs(view.z - 1) < 1e-3) fit();
@@ -4892,9 +5305,10 @@ export function mount(root) {
   const info = (shown, group, label) => K.info(shown, group, label);
   // Tools
   kb("move", "V", "Tools", "Move", () => setTool("move"));
-  kb("marquee", "M", "Tools", "Marquee", () => { if (selShape === "lasso") selShape = marquee; setTool("select"); renderTools(); savePrefs(); });
+  kb("marquee", "M", "Tools", "Marquee", () => { if (selShape === "lasso" || selShape === "object") selShape = marquee; setTool("select"); renderTools(); savePrefs(); });
   kb("ellipse", "Shift+M", "Tools", "Rect ↔ ellipse", () => { selShape = marquee = selShape === "rect" ? "ellipse" : "rect"; setTool("select"); renderTools(); savePrefs(); });
   kb("lasso", "L", "Tools", "Lasso select", () => { selShape = "lasso"; setTool("select"); renderTools(); savePrefs(); });
+  kb("objsel", "W", "Tools", "Object select", () => { selShape = "object"; setTool("select"); renderTools(); renderProps(); savePrefs(); });
   kb("crop", "C", "Tools", "Crop", () => setTool("crop"));
   kb("brush", "B", "Tools", "Brush", () => setTool("brush"));
   kb("eraser", "E", "Tools", "Eraser", () => setTool("eraser"));
@@ -4910,6 +5324,8 @@ export function mount(root) {
   kb("zoomOut", "-|Shift+-", "View", "Zoom out", () => smoothZoom(0.8, rect.width / 2, rect.height / 2), (e) => !(e.shiftKey && tool === "move"), { ctx: "zoom" });
   kb("fit", "Shift+1", "View", "Fit", () => fit());
   kb("zoom100", "Shift+0", "View", "100%", () => zoomTo100());
+  kb("backdrop", "Shift+V", "View", "Cycle backdrop", () => cycleBackdrop());
+  kb("compareOrig", "Shift+\\", "View", "Compare original", () => { if (!compareOrig && doc?._orig) { compareOrig = true; invalidate(true); } }, () => !!doc?._orig && !crop, { hold: true, up: () => { if (compareOrig) { compareOrig = false; invalidate(true); } } });
   info("Double-click", "View", "Fit ↔ 100%");
   // Edit
   kb("undo", "Ctrl+Z", "Edit", "Undo", () => undo());
@@ -4920,7 +5336,11 @@ export function mount(root) {
   kb("cut", "Ctrl+X", "Edit", "Cut", () => cut());
   kb("paste", "Ctrl+V", "Edit", "Paste", () => pasteKey(false));
   kb("pasteInPlace", "Ctrl+Shift+V", "Edit", "Paste in place", () => pasteKey(true));
+  kb("adjust", "A", "Edit", "Adjust", () => openAdjust());
+  kb("trimTransparent", "", "Edit", "Trim transparent", () => trimTransparent());
+  kb("sendToColor", "", "Edit", "Open in Color Picker", () => sendToColor());
   kb("export", "Ctrl+E|Ctrl+Shift+S", "Edit", "Export", () => openExport(), null, { typing: true });
+  kb("quickExport", "Ctrl+Alt+E", "Edit", "Quick export", () => quickExport());
   kb("resize", "Ctrl+Alt+I", "Edit", "Size", () => openResize());
   kb("open", "Ctrl+O", "Edit", "Open", () => choose(false));
   kb("saveProject", "Ctrl+S", "Edit", "Save project", () => saveProject());
@@ -4932,6 +5352,7 @@ export function mount(root) {
   info("Double-click a name", "Layers", "Rename");
   info("Right-click", "Layers", "Layers here");
   kb("duplicate", "Ctrl+J", "Layers", "Duplicate", () => copyToLayer());
+  kb("cutLayer", "Ctrl+Shift+J", "Layers", "Cut to layer", () => cutToLayer());
   kb("newLayer", "Ctrl+Alt+N|Ctrl+Shift+L", "Layers", "New layer", () => layerOps.new());
   kb("group", "Ctrl+G", "Layers", "Group", () => layerOps.group());
   kb("ungroup", "Ctrl+Shift+G", "Layers", "Ungroup", () => layerOps.ungroup());
@@ -4957,6 +5378,11 @@ export function mount(root) {
   info("Shift Alt drag", "Selection", "Intersect");
   kb("selectAll", "Ctrl+A", "Selection", "Select all", () => selectAll());
   kb("deselect", "Ctrl+D", "Selection", "Deselect", () => deselect());
+  kb("selectSubject", "Shift+S", "Selection", "Select subject", () => { selShape = "object"; setTool("select"); os.subject(); });
+  kb("objselCand", "Tab", "Selection", "Cycle object scope", () => os.cycleCand(1), () => tool === "select" && selShape === "object" && os.hasCands(), { ctx: "objsel" });
+  kb("selMask", "Ctrl+Shift+K", "Selection", "Mask from selection", () => selectionToMask());
+  kb("fillFg", "Alt+Backspace", "Selection", "Fill foreground", () => fillSelection(brush.color));
+  kb("fillBg", "Ctrl+Backspace", "Selection", "Fill background", () => fillSelection(brush.bg));
   // with no selection, the usual "invert" key inverts the layer's mask (people reach for it after removing a background)
   kb("invert", "Ctrl+Shift+I", "Selection", "Invert", () => { if (!selection && selLayer()?.mask) invertMask(selLayer()); else invertSelection(); });
   kb("invertMask", "Ctrl+I", "Selection", "Invert mask", () => { if (selLayer()?.mask) invertMask(selLayer()); });
@@ -5170,7 +5596,7 @@ export function mount(root) {
   migrate().finally(showResume);
 
   // test hook: lets an automated check feed files the same way a drop does
-  root._qc = { up: upscaler, open: (files) => openFiles(files.map((file) => ({ file }))), openNew: (files) => openFiles(files.map((file) => ({ file })), { asLayers: false }), stats, get doc() { return doc; }, get view() { return view; }, get selection() { return selection; }, ops: layerOps, cycleBlend: (d) => cycleBlend(selNode(), d), select: (id) => { setSel(id); renderLayers(); }, get last() { return ex.blob; }, renderNow: () => { if (raf) cancelAnimationFrame(raf); raf = 0; frame(); },
+  root._qc = { up: upscaler, objsel: os, openAdjust, trimTransparent, selectionToMask, cutToLayer, alignLayers, fillSelection, cycleBackdrop, open: (files) => openFiles(files.map((file) => ({ file }))), openNew: (files) => openFiles(files.map((file) => ({ file })), { asLayers: false }), stats, get doc() { return doc; }, get view() { return view; }, get selection() { return selection; }, ops: layerOps, cycleBlend: (d) => cycleBlend(selNode(), d), select: (id) => { setSel(id); renderLayers(); }, get last() { return ex.blob; }, renderNow: () => { if (raf) cancelAnimationFrame(raf); raf = 0; frame(); },
     get collapsed() { return [...collapsed]; }, toggleCollapsed: (id) => { if (collapsed.has(id)) collapsed.delete(id); else collapsed.add(id); renderLayers(); saveSession(); },
     addMask: () => addMask(selLayer()),
     get tool() { return tool; },
@@ -5192,8 +5618,18 @@ export function mount(root) {
       return { layersMB: +(layers / 2 ** 20).toFixed(1), undoMB: +(hbytes / 2 ** 20).toFixed(1), undoBudgetMB: BUDGET / 2 ** 20, steps: hist.length, workers: Object.keys(pool), jsHeapMB: performance.memory ? +(performance.memory.usedJSHeapSize / 2 ** 20).toFixed(1) : null, uaMB: ua && +(ua / 2 ** 20).toFixed(1) };
     }, get hist() { return { n: hist.length, i: hi, bytes: hbytes } }, get prefs() { return { autoSel, autoGroup, selMode, selShape } } };
 
+  addEventListener("quickcut:setBrushColor", (e) => {
+    const hex = e.detail?.hex;
+    if (!hex || !/^#[\da-f]{6}$/i.test(hex)) return;
+    brush.color = hex.toUpperCase();
+    savePrefs();
+    if (doc) renderProps();
+  });
+
   return {
     openProject: (file, handle) => openProjectFile(file, handle),
+    openImage: (file) => openFiles([{ file }], { asLayers: false }),
+    hasDoc: () => !!doc,
     show() {
       visible = true;
       if (!doc) { showRecents(); showResume(); return; }

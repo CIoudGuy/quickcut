@@ -4,5 +4,6 @@
 !.gitignore
 !README.md
 !fetch.py
+!objsel_export.py
 !export_upscale.py
 !manifest.json

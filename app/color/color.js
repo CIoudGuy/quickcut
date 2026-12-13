@@ -34,6 +34,36 @@ function hslOf(hex) {
   }
   return [Math.round(hh) % 360, Math.round(s * 100), Math.round(l * 100)];
 }
+const srgbLin = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+function oklchOf(hex) {
+  const [r, g, b] = rgbOf(hex).map((v) => srgbLin(v / 255));
+  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+  const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+  const L = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+  const A = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+  const B = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+  const C = Math.hypot(A, B);
+  let H = (Math.atan2(B, A) * 180) / Math.PI;
+  if (H < 0) H += 360;
+  return [+(L * 100).toFixed(1), +C.toFixed(3), Math.round(C < 1e-4 ? 0 : H)];
+}
+function relLum(hex) {
+  const [r, g, b] = rgbOf(hex).map((v) => srgbLin(v / 255));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+function contrastRatio(a, b) {
+  const la = relLum(a), lb = relLum(b);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+const wcagTag = (r) => (r >= 7 ? "AAA" : r >= 4.5 ? "AA" : r >= 3 ? "AA+" : "Fail");
+function mixHex(a, b, t) {
+  const A = rgbOf(a), B = rgbOf(b);
+  return toHex(Math.round(A[0] + (B[0] - A[0]) * t), Math.round(A[1] + (B[1] - A[1]) * t), Math.round(A[2] + (B[2] - A[2]) * t));
+}
+function shadesOf(hex) {
+  return [mixHex(hex, "#FFFFFF", 0.72), mixHex(hex, "#FFFFFF", 0.45), mixHex(hex, "#FFFFFF", 0.2), hex, mixHex(hex, "#000000", 0.22), mixHex(hex, "#000000", 0.48), mixHex(hex, "#000000", 0.72)];
+}
 
 export function mount(root) {
   if (!document.querySelector(`link[href="${CSS}"]`)) document.head.append(h(`<link rel="stylesheet" href="${CSS}">`));
@@ -86,7 +116,9 @@ export function mount(root) {
         <aside class="cl-panel">
           <section class="cl-pick" aria-label="Picked colour">
             <span class="cl-swatch"></span>
+            <div class="cl-contrast" hidden></div>
             <div class="cl-values"></div>
+            <div class="cl-shades" hidden aria-label="Shades"></div>
           </section>
           <section class="cl-sec" aria-label="History">
             <div class="cl-sec-head"><span class="label">History</span><span class="cl-badge mono cl-hcount" hidden></span><span class="spacer"></span>
@@ -100,6 +132,7 @@ export function mount(root) {
           </section>
           <section class="cl-sec" aria-label="Palette">
             <div class="cl-sec-head"><span class="label">Palette</span><span class="spacer"></span>
+              <button class="ib sm cl-palcopy" type="button" aria-haspopup="menu" aria-label="Copy palette" title="Copy palette">${icon("copy", 14)}</button>
               <div class="cl-count" role="group" aria-label="Number of colours"><button class="ib sm cl-fewer" type="button" aria-label="Fewer colours">${icon("minus", 12)}</button><span class="mono cl-n" aria-live="polite"></span><button class="ib sm cl-more" type="button" aria-label="More colours">${icon("plus", 12)}</button></div></div>
             <div class="cl-pal"></div>
           </section>
@@ -112,7 +145,7 @@ export function mount(root) {
   const stage = q(".cl-stage"), box = q(".cl-box"), edge = q(".cl-edge"), curEl = q(".cl-cur"), chip = q(".cl-chip"), gridCv = q(".cl-grid");
   makeMovable(q(".cl-zoomchip"), "color.zoom");
   const zo = q(".cl-zo"), zi = q(".cl-zi"), zp = q(".cl-zp"), zf = q(".cl-zf");
-  const thumbsEl = q(".cl-thumbs"), swatch = q(".cl-swatch"), valuesEl = q(".cl-values"), histEl = q(".cl-hist"), savedEl = q(".cl-saved"), palEl = q(".cl-pal");
+  const thumbsEl = q(".cl-thumbs"), swatch = q(".cl-swatch"), contrastEl = q(".cl-contrast"), valuesEl = q(".cl-values"), shadesEl = q(".cl-shades"), histEl = q(".cl-hist"), savedEl = q(".cl-saved"), palEl = q(".cl-pal");
   const nEl = q(".cl-n");
   const nameEl = q(".cl-name"), studioBtn = q(".cl-studio");
 
@@ -691,17 +724,18 @@ export function mount(root) {
   }
 
   // ── panel ─────────────────────────────────────────────────────────────────
-  const rows = ["HEX", "RGB", "HSL"].map((k) => {
+  const rows = ["HEX", "RGB", "HSL", "OKLCH"].map((k) => {
     const r = h(`<div class="cl-row"><span class="k">${k}</span><span class="v mono">–</span><span class="cd" hidden role="status">${icon("check", 14, { stroke: 2 })}Copied</span><button class="ib sm cp" type="button" aria-label="Copy ${k}" title="${K.tip(`Copy ${k}`, k === "HEX" ? "copyHex" : k === "RGB" ? "copyRgb" : "")}">${icon("copy", 14)}</button></div>`);
     valuesEl.append(r);
     return r;
   });
   const valueTexts = (hex) => {
-    const [r, g, b] = rgbOf(hex), [hh, s, l] = hslOf(hex);
+    const [r, g, b] = rgbOf(hex), [hh, s, l] = hslOf(hex), [ol, oc, oh] = oklchOf(hex);
     return [
       { show: hex, copy: hex },
       { show: `${r}, ${g}, ${b}`, copy: `rgb(${r}, ${g}, ${b})` },
       { show: `${hh}°, ${s}%, ${l}%`, copy: `hsl(${hh}, ${s}%, ${l}%)` },
+      { show: `${ol}% ${oc} ${oh}`, copy: `oklch(${ol}% ${oc} ${oh})` },
     ];
   };
   const curHex = () => (cur && cur.sel >= 0 ? cur.colors[cur.sel] : null);
@@ -734,7 +768,52 @@ export function mount(root) {
       r.querySelectorAll(".cd").forEach((x) => { if (!hex) x.hidden = true; });
       if (!hex) r.querySelector(".cp").hidden = false;
     });
+    // WCAG contrast readout vs White, Black, and previous picked swatch + 7-step shade ramp
+    contrastEl.hidden = !hex;
+    shadesEl.hidden = !hex;
+    if (hex) {
+      const rw = contrastRatio(hex, "#FFFFFF"), rb = contrastRatio(hex, "#000000");
+      const prevHex = cur && cur.colors.length > 1 ? cur.colors[cur.sel > 0 ? cur.sel - 1 : 1] : null;
+      const chip = (bg, fg, ratio, title) => `<span class="cl-cchip" title="${title}"><span class="cl-cdot" style="background:${bg};color:${fg}">Aa</span><span class="mono">${ratio.toFixed(1)}</span><span class="cl-ctag${ratio >= 4.5 ? " pass" : ""}">${wcagTag(ratio)}</span></span>`;
+      contrastEl.innerHTML = chip(hex, "#FFFFFF", rw, "Contrast on white") + chip(hex, "#000000", rb, "Contrast on black")
+        + (prevHex && prevHex !== hex ? chip(hex, prevHex, contrastRatio(hex, prevHex), `Contrast vs ${prevHex}`) : "")
+        + `<button type="button" class="btn-g sm cl-usephoto" title="Use as Photo brush colour">Photo</button>`;
+      contrastEl.querySelector(".cl-usephoto").onclick = () => {
+        dispatchEvent(new CustomEvent("quickcut:setBrushColor", { detail: { hex } }));
+        toast(`${hex} set as Photo brush`, { info: true, ms: 1400 });
+      };
+      const frag = document.createDocumentFragment();
+      for (const sh of shadesOf(hex)) {
+        const b = h(`<button type="button" class="cl-sh" title="Copy ${sh}" aria-label="${sh}"></button>`);
+        b.style.background = sh;
+        if (sh === hex) b.classList.add("cur");
+        b.onclick = () => { copyText(sh).then((ok) => toast(ok ? `Copied ${sh}` : "Couldn't copy", { bad: !ok })); };
+        frag.append(b);
+      }
+      shadesEl.replaceChildren(frag);
+    }
   }
+  q(".cl-palcopy").onclick = () => {
+    const list = cur?.palette?.colors || [];
+    if (!list.length) return;
+    const formats = [
+      ["css", "CSS variables", () => `:root {\n${list.map((c, i) => `  --color-${i + 1}: ${c};`).join("\n")}\n}`],
+      ["tw", "Tailwind", () => `{\n${list.map((c, i) => `  "${i + 1}": "${c}",`).join("\n")}\n}`],
+      ["json", "JSON", () => JSON.stringify(list, null, 2)],
+      ["hex", "HEX list", () => list.join("\n")],
+      ["rbx", "Roblox Color3", () => list.map((c, i) => { const [r, g, b] = rgbOf(c); return `local color${i + 1} = Color3.fromRGB(${r}, ${g}, ${b})`; }).join("\n")],
+    ];
+    const el = h(`<div class="ph-menu cl-palmenu" role="menu" aria-label="Copy palette">${formats.map(([id, lab]) => `<button type="button" role="menuitem" data-pf="${id}">${lab}</button>`).join("")}</div>`);
+    const lay = openLayer(el, { anchor: q(".cl-palcopy"), width: 176, reopen: false });
+    if (lay.toggledOff) return;
+    el.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-pf]");
+      if (!b) return;
+      lay.close();
+      const f = formats.find((x) => x[0] === b.dataset.pf);
+      if (f) copyText(f[2]()).then((ok) => toast(ok ? `Copied ${f[1]}` : "Couldn't copy", { bad: !ok }));
+    });
+  };
   swatch.onclick = () => { const hex = curHex(); if (hex) copyValue(0, hex); };
 
   function renderHistory() {
@@ -1178,6 +1257,7 @@ export function mount(root) {
     get grid() { return gridCv; }, get stage() { return stage; },
   };
   return {
+    hasDoc: () => !!cur,
     show() { active = true; if (!cur) { refreshRecents(); renderResume(resumeBox, "color", (rec) => restore(rec.state)); } else layout(); },
     hide() { active = false; hideChip(); stopZoomAnim(); },
     back() { return false; },

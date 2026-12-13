@@ -23,6 +23,9 @@ Upstream (all permissively licensed):
     SRVGGNetCompact from Real-ESRGAN, BSD-3-Clause), Max = SwinIR-L real-world x4 GAN (Apache-2.0 code
     and weights, github.com/JingyunLiang/SwinIR). PyTorch weights -> ONNX in export_upscale.py (needs
     `pip install torch spandrel onnx onnxruntime onnxconverter-common`).
+  * Object selection (photo/OBJECT_SELECT.md): Fast = SAM 2.1 tiny, Max = SAM 2.1 large plus SAM-HQ2's
+    decoder for boxes, all Apache-2.0 code and weights (github.com/facebookresearch/sam2,
+    github.com/SysCV/sam-hq). PyTorch checkpoints -> ONNX in objsel_export.py (needs PyTorch, see there).
 
 Preparation of the model (deterministic):
   1. Split/Concat nodes with more than 8 outputs/inputs are rewritten as small trees: WebGPU lets a
@@ -113,6 +116,47 @@ UPSCALE = {
         "max": {"file": "upscale-max", "name": "SwinIR-L real-world x4 (GAN)", "license": "Apache-2.0", "scale": 4, "tile": 128, "overlap": 16, "gpu": True},
     },
 }
+# Object selection (Photo → Select → Object, ../photo/OBJECT_SELECT.md): promptable segmentation models
+# exported from their PyTorch checkpoints by objsel_export.py (needs PyTorch and the model's code, cloned
+# here at a pinned commit; see that file). "info" is what the worker (photo/objsel-worker.js) needs.
+OBJSEL = {
+    "fast": {
+        "folder": "objsel-sam2.1-tiny", "name": "SAM 2.1 tiny (8-bit)", "license": "Apache-2.0",
+        "repo": "https://github.com/facebookresearch/sam2.git", "commit": "2b90b9f5ceec907a1c18123530e92e794ad901a4",
+        "ckpt": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt",
+        "ckpt_sha256": "7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69",
+        "family": "sam2", "cfg": "configs/sam2.1/sam2.1_hiera_t.yaml", "enc": "q8f16",
+        # SHA-256 of the prepared files (torch 2.9.1, onnx 1.23.2, onnxruntime(-gpu) 1.23.2, onnxconverter-common 1.16.0, onnxsim 0.8.1; informational)
+        "prepared": {"enc": "d274b32b8045cfa6c1382500049643d23964db1fe0088ffd7f05fa4a2ede2fa4", "dec": "4d32f55bd2f3602fd46e52263e4534e84bb817ff57be16f18b0531be23a0f040"},
+        "info": {"family": "sam2", "size": 1024, "resize": "square", "mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225], "stability": [0.05, 0.98]},
+    },
+    "max": {
+        # SAM 2.1 large for clicks; for a box alone the SAM-HQ2 decoder (HQ-SAM 2: the same encoder and
+        # decoder weights as SAM 2.1 large, checked, plus the HQ token), whose box masks are much better on
+        # fine detail but whose click masks are worse (measured in OBJECT_SELECT.md)
+        "folder": "objsel-sam2.1-large", "name": "SAM 2.1 large + SAM-HQ2 box decoder (8-bit)", "license": "Apache-2.0",
+        "repo": "https://github.com/facebookresearch/sam2.git", "commit": "2b90b9f5ceec907a1c18123530e92e794ad901a4",
+        "ckpt": "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_large.pt",
+        "ckpt_sha256": "2647878d5dfa5098f2f8649825738a9345572bae2d4350a2468587ece47dd318",
+        "family": "sam2", "cfg": "configs/sam2.1/sam2.1_hiera_l.yaml", "enc": "q8f16",
+        "box": {
+            "repo": "https://github.com/SysCV/sam-hq.git", "commit": "e696978d60352dc9a26b12631cd91781502c6546", "subdir": "sam-hq2",
+            "ckpt": "https://huggingface.co/lkeab/hq-sam/resolve/09b02a333b37772133eff3997bdba997867374b7/sam2.1_hq_hiera_large.pt",
+            "ckpt_sha256": "03b8be4b4f282c3d7365715a033918d9ac67cbc597660ccc274448aa1c8cdb05",
+            "cfg": "configs/sam2.1/sam2.1_hq_hiera_l.yaml",
+        },
+        "prepared": {"enc": "0b2c53de720204f5f0b9ab33f25b05abcfbca4a3745711fb4c2dac8c49deaec6", "dec": "2debb633408e10cbdbb65ca042542716a5d995ad90a4b6feb8929494c81f185a",
+                     "box": "2d55c90babf2e05ed1f6fad9465e25a5d9f3332ddb19ab1289eff63aedca856e"},
+        "info": {"family": "sam2", "size": 1024, "resize": "square", "mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225], "stability": [0.05, 0.98], "gpu": True},
+    },
+}
+_OUT = {"enc": "encoder", "dec": "decoder", "box": "decoder_box"}
+for _t, _o in OBJSEL.items():
+    for _r in ("enc", "dec", "box"):
+        if _r in _o["prepared"]:
+            _src = _o["box"] if _r == "box" else _o
+            SOURCES[f"objsel-{_t}-{_r}"] = {"url": _src["ckpt"], "sha256": _src["ckpt_sha256"], "out": f"{_o['folder']}/{_OUT[_r]}.onnx",
+                                            "objsel": _t, "prepared_sha256": _o["prepared"][_r]}
 # small runtime files that live in the repo (vendor/ort); checked here so a version mismatch shows
 VENDOR = {
     "ort.webgpu.min.mjs": "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.mjs",
@@ -248,6 +292,38 @@ def prepare(src, dst, sum_to_add=False):
     q.model.save_model_to_file(dst, False)
 
 
+def build_objsel(tier, tmpdir):
+    """Object selection model of `tier`: clone its code at the pinned commit, download the checkpoint,
+    export and prepare (objsel_export.py), write <folder>/encoder.onnx and decoder.onnx (and, for a model
+    with a box decoder, decoder_box.onnx from that second checkpoint)."""
+    import shutil, subprocess
+    sys.path.insert(0, HERE)
+    import objsel_export as X
+    o = OBJSEL[tier]
+    os.makedirs(os.path.join(HERE, o["folder"]), exist_ok=True)
+    for role, src in (("main", o), ("box", o.get("box"))):
+        if not src:
+            continue
+        repo = os.path.join(tmpdir, f"repo-{tier}-{role}")
+        if not os.path.isdir(repo):
+            subprocess.run(["git", "clone", "-q", src["repo"], repo], check=True)
+        subprocess.run(["git", "-C", repo, "checkout", "-q", src["commit"]], check=True)
+        ckpt = os.path.join(tmpdir, f"objsel-{tier}-{role}.pt")
+        download(src["ckpt"], ckpt, src["ckpt_sha256"])
+        print("export", tier, role)
+        work = os.path.join(tmpdir, f"objsel-{tier}-{role}")
+        X.export(o["family"], os.path.join(repo, src.get("subdir", "")), ckpt, work, src["cfg"])
+        enc, dec = X.prepare(work, o["enc"] if role == "main" else "fp32", prepare)
+        if role == "main":
+            os.replace(enc, os.path.join(HERE, o["folder"], "encoder.onnx"))
+            os.replace(dec, os.path.join(HERE, o["folder"], "decoder.onnx"))
+        else:
+            os.replace(dec, os.path.join(HERE, o["folder"], "decoder_box.onnx"))
+        for p in (work, repo):  # (git marks its pack files read-only)
+            shutil.rmtree(p, onerror=lambda f, q, e: (os.chmod(q, 0o700), f(q)))
+        os.remove(ckpt)
+
+
 def main():
     files = {}
     tmpdir = os.path.join(HERE, "_src")
@@ -267,7 +343,13 @@ def main():
             if h.hexdigest() == o["sha256"]:
                 files[key] = {**o, "parts": [p.replace("\\", "/") for p in o["parts"]]}  # already prepared and split (URLs: forward slashes)
                 continue
-        if s.get("export"):
+        if s.get("objsel"):
+            if not os.path.exists(out):
+                build_objsel(s["objsel"], tmpdir)  # writes the encoder and the decoder
+            got = sha(out)
+            if s["prepared_sha256"] and got != s["prepared_sha256"]:
+                print(f"note: {key} prepared SHA-256 is {got} (expected {s['prepared_sha256']}); the manifest uses the new one")
+        elif s.get("export"):
             raw = os.path.join(tmpdir, key + os.path.splitext(s["url"])[1])
             if not os.path.exists(out):
                 download(s["url"], raw, s["sha256"])
@@ -327,6 +409,7 @@ def main():
         "files": files,
         "models": MODELS,
         "upscale": UPSCALE,
+        "objsel": {t: {"name": o["name"], "license": o["license"], "files": [f"objsel-{t}-{r}" for r in ("enc", "dec", "box") if r in o["prepared"]], **o["info"]} for t, o in OBJSEL.items()},
     }
     with open(os.path.join(HERE, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=1)
