@@ -13,12 +13,23 @@ import { icon, h, esc, toast, openLayer } from "../shared/ui.js";
 /** Select-tool shape icon (corners around an object) and the Subject button's icon (16×16 paths). */
 export const OBJ_ICON = "M2.5 5V2.5H5M11 2.5h2.5V5M13.5 11v2.5H11M5 13.5H2.5V11M8 5c1.7 0 3 1.3 3 3s-1.3 3-3 3-3-1.3-3-3 1.3-3 3-3z";
 const SUBJ_ICON = "M8 2.8a2.2 2.2 0 1 1 0 4.4 2.2 2.2 0 0 1 0-4.4zM3.8 13.5c.5-2.6 2.1-4 4.2-4s3.7 1.4 4.2 4";
+const PLUS_ICON = "M8 3.2v9.6M3.2 8h9.6";
+const MINUS_ICON = "M3.2 8h9.6";
+const NEW_ICON = "M3.5 3.5h9v9h-9z";
+const PROMPT_MODES = [["add", "+", PLUS_ICON, "Add (Shift · X)"], ["sub", "−", MINUS_ICON, "Remove (Alt · Right-click · X)"], ["new", "New", NEW_ICON, "New selection"]];
 const TIERS = [["fast", "Fast"], ["max", "Max"]];
 const HOVER_PX = 768; // hover tint resolution (long side)
 const ENC_PX = 1024; // composite sent to the encoder (long side)
 
 export function createObjSel(api) {
-  const S = { w: null, seq: 0, pending: new Map(), st: null, ready: null, tier: null, ep: null, emb: null, embKey: "", ver: "", cur: null, hov: null, hovBusy: false, hovNext: null, job: null, el: null, objSeq: 0, hoverOn: true, sampleMode: "all" };
+  const S = {
+    w: null, seq: 0, pending: new Map(), st: null, ready: null, tier: null, ep: null,
+    emb: null, embKey: "", ver: "",
+    session: null, // { baseSel, groups: Array<{id, stateId, op, points, box, shape, bb, cand}>, activeId, sel }
+    promptMode: "add",
+    hov: null, hovBusy: false, hovNext: null, job: null, el: null,
+    objSeq: 0, groupSeq: 0, epoch: 0, hoverOn: true, sampleMode: "all",
+  };
   try {
     S.tierPref = localStorage.getItem("quickcut.photo.osq") || "fast";
     S.hoverOn = localStorage.getItem("quickcut.photo.oshov") !== "0";
@@ -53,7 +64,7 @@ export function createObjSel(api) {
     S.w = null;
     for (const p of S.pending.values()) p.reject(Object.assign(new Error("cancelled"), { cancelled: true }));
     S.pending.clear();
-    S.ready = null; S.emb = null; S.embKey = ""; S.hov = null; S.cur = null;
+    S.ready = null; S.emb = null; S.embKey = ""; S.hov = null; S.session = null;
   }
 
   const tierOk = (t) => !S.st?.models?.[t]?.unfit && !(t === "max" && epPref() === "wasm");
@@ -97,7 +108,7 @@ export function createObjSel(api) {
     // the picture at full size (<= 40 MP) for edges that follow it
     const fs = Math.min(1, Math.sqrt(40e6 / (d.w * d.h))), fc = s === 1 ? null : api.flat(fs, S.sampleMode);
     const full = fc ? fc.transferToImageBitmap() : await createImageBitmap(bm);
-    S.embKey = key; S.cur = null; S.hov = null;
+    S.embKey = key; S.session = null; S.hov = null;
     S.emb = call({ op: "embed", bitmap: bm, full, key, W: d.w, H: d.h }, [bm, full]).finally(() => job?.done());
     try { await S.emb; } catch (e) { S.emb = null; S.embKey = ""; throw e; }
     return S.emb;
@@ -186,6 +197,57 @@ export function createObjSel(api) {
 
   // ── prompts → selection ──
   const inBox = (b, x, y, m = 0) => b && x >= b.x - m && y >= b.y - m && x <= b.x + b.w + m && y <= b.y + b.h + m;
+  let probeCtx = null;
+  function maskAlphaAt(shape, x, y) {
+    if (!shape || shape.kind !== "px" || !shape.c) return 0;
+    const lx = Math.floor(x - shape.x), ly = Math.floor(y - shape.y);
+    if (lx < 0 || ly < 0 || lx >= shape.w || ly >= shape.h) return 0;
+    if (!probeCtx) probeCtx = new OffscreenCanvas(1, 1).getContext("2d", { willReadFrequently: true });
+    probeCtx.clearRect(0, 0, 1, 1);
+    probeCtx.drawImage(shape.c, -lx, -ly);
+    return probeCtx.getImageData(0, 0, 1, 1).data[3];
+  }
+  function cloneSession(s) {
+    if (!s) return null;
+    return {
+      baseSel: s.baseSel,
+      activeId: s.activeId,
+      sel: s.sel,
+      groups: s.groups.map((g) => ({
+        ...g,
+        points: g.points.map((p) => [p[0], p[1], p[2]]),
+        box: g.box ? [...g.box] : null,
+        bb: g.bb ? { ...g.bb } : null,
+        cand: g.cand ? { ...g.cand } : null,
+      })),
+    };
+  }
+  function snap() {
+    const sel = api.selection();
+    return S.session && S.session.sel === sel ? cloneSession(S.session) : null;
+  }
+  function restore(saved) {
+    S.epoch++;
+    S.session = cloneSession(saved);
+    S.hov = null;
+    api.invalidate();
+  }
+  function composeSession(baseSel, groups) {
+    let sel = baseSel || null;
+    for (const g of groups) {
+      if (g.shape) sel = api.combine(sel, g.op, g.shape);
+    }
+    return sel;
+  }
+  function activeSession() {
+    const sel = api.selection();
+    return S.session && S.session.sel === sel ? S.session : null;
+  }
+  function activeGroup() {
+    const ses = activeSession();
+    if (!ses || !ses.groups.length) return null;
+    return ses.groups.find((g) => g.id === ses.activeId) || ses.groups[ses.groups.length - 1];
+  }
   function shapeOf(r) {
     const path = new Path2D(), P = r.polys;
     for (let i = 0; i < P.length;) {
@@ -195,66 +257,237 @@ export function createObjSel(api) {
     }
     return { kind: "px", x: r.x, y: r.y, w: r.w, h: r.h, c: r.mask, path };
   }
-  /** One prompt (a click or a box) with the selection mode the modifiers chose. */
-  async function prompt({ pt = null, box = null, op }) {
-    const sel = api.selection();
-    let cur = S.cur && sel === S.cur.sel ? S.cur : null; // after an undo or another selection, a new object
-    let label;
-    // Shift / Alt click inside the current object's box: one more point for that object (the model
-    // re-predicts the whole object); elsewhere: a new object added to / subtracted from the selection
-    const near = (p) => Math.hypot(p[0] - pt[0], p[1] - pt[1]) < 0.04 * Math.max(cur.bb.w, cur.bb.h) + 4;
-    if (pt && cur && op === "sub" && cur.points.some((p) => near(p))) {
-      // Alt click on an existing pin removes that pin (the last positive pin removes the object)
-      cur = { ...cur, id: ++S.objSeq, points: cur.points.filter((p) => !near(p)), cand: null };
-      label = "Remove from object";
-      if (!cur.points.some((p) => p[2] === 1) && !cur.box) {
-        const next = cur.op === "new" ? null : cur.base;
-        S.cur = null; S.hov = null;
-        api.setSelection(next, label);
-        return;
+  function hitPin(groups, pt) {
+    const z = Math.max(0.05, api.zoom?.() || 1);
+    const tol = 7.5 / z;
+    let best = null;
+    for (let gi = groups.length - 1; gi >= 0; gi--) {
+      const g = groups[gi];
+      for (let pi = g.points.length - 1; pi >= 0; pi--) {
+        const p = g.points[pi];
+        const d = Math.hypot(p[0] - pt[0], p[1] - pt[1]);
+        if (d <= tol && (!best || d < best.d)) best = { gi, pi, d, p, g };
       }
-    } else if (pt && cur && (op === "add" || op === "sub") && inBox(cur.bb, pt[0], pt[1], 0.03 * Math.max(cur.bb.w, cur.bb.h))) {
-      cur = { ...cur, points: [...cur.points, [pt[0], pt[1], op === "add" ? 1 : 0]], cand: null };
-      label = op === "add" ? "Add to object" : "Remove from object";
-    } else {
-      cur = { id: ++S.objSeq, points: pt ? [[pt[0], pt[1], 1]] : [], box, op, base: op === "new" ? null : sel, cand: null };
-      label = { new: "Select object", add: "Add object", sub: "Subtract object", int: "Intersect object" }[op];
     }
-    const multi = !cur.box && cur.points.length === 1;
-    const r = await call({ op: "decode", points: cur.points, box: cur.box, obj: cur.id, multi });
-    S.stats = r.ms;
-    if (!r.mask && cur.points.length < 2) { toast("Nothing found there", { info: true, ms: 1500 }); return; }
-    // (a refined object can end up empty: then only what was selected before it is left)
-    const next = r.mask ? api.combine(cur.base, cur.op, shapeOf(r)) : cur.op === "sub" || cur.op === "int" ? cur.base : cur.op === "add" ? cur.base : null;
-    if (r.mask) cur.bb = { x: r.x, y: r.y, w: r.w, h: r.h };
-    cur.cand = r.cand || null;
-    cur.sel = next;
-    S.cur = cur;
+    return best;
+  }
+  function setPromptMode(m) {
+    if (!PROMPT_MODES.some((x) => x[0] === m)) return;
+    S.promptMode = m;
     S.hov = null;
-    api.setSelection(next, label);
+    api.setCursor?.();
+    api.renderProps();
+    api.invalidate();
+  }
+  function togglePromptMode() {
+    setPromptMode(S.promptMode === "sub" ? "add" : "sub");
+  }
+  function effectiveOp(e) {
+    if (e.button === 2) return "sub";
+    if (e.shiftKey && e.altKey) return "int";
+    if (e.shiftKey) return "add";
+    if (e.altKey) return "sub";
+    return S.promptMode;
+  }
+  function commitSession(prevSes, nextSes, label) {
+    const nextSel = nextSes ? nextSes.sel : null;
+    S.session = nextSes;
+    S.hov = null;
+    api.setSelection(nextSel, label, { before: cloneSession(prevSes), after: cloneSession(nextSes) });
     api.renderProps();
   }
-  const hasCands = () => !!(S.cur && S.cur.sel === api.selection() && S.cur.cand && S.cur.cand.count > 1);
+  /** One prompt (a click or a box) with the prompt mode chosen by toolbar, modifiers, or right-click. */
+  async function prompt({ pt = null, box = null, op, explicitSub = false }) {
+    const epoch0 = S.epoch;
+    const sel = api.selection();
+    const prevSes = activeSession();
+    const fresh = !sel || op === "new";
+    const baseSel = fresh ? null : (prevSes ? prevSes.baseSel : sel);
+    const groups = fresh ? [] : (prevSes ? prevSes.groups.map((g) => ({
+      ...g,
+      points: g.points.map((p) => [p[0], p[1], p[2]]),
+      box: g.box ? [...g.box] : null,
+      bb: g.bb ? { ...g.bb } : null,
+      cand: g.cand ? { ...g.cand } : null,
+    })) : []);
+
+    // 1. Removing an existing pin: right-click / Alt-click on any pin, or opposite-mode click directly on a pin
+    if (pt && !fresh && groups.length) {
+      const hit = hitPin(groups, pt);
+      if (hit) {
+        const pinIsPositive = hit.g.op === "sub" ? hit.p[2] === 0 : hit.p[2] === 1;
+        const removeThisPin = explicitSub || (op === "sub" && pinIsPositive) || (op === "add" && !pinIsPositive);
+        if (removeThisPin) {
+          const g = groups[hit.gi];
+          g.points.splice(hit.pi, 1);
+          g.cand = null;
+          if (!g.points.some((p) => p[2] === 1) && !g.box) {
+            groups.splice(hit.gi, 1);
+            const nextSel = composeSession(baseSel, groups);
+            const nextSes = groups.length ? { baseSel, groups, activeId: groups[groups.length - 1].id, sel: nextSel } : null;
+            if (S.epoch !== epoch0) return;
+            commitSession(prevSes, nextSes, "Remove pin");
+            return;
+          }
+          const nextStateId = ++S.objSeq;
+          const multi = !g.box && g.points.length === 1;
+          const r = await call({ op: "decode", points: g.points, box: g.box, obj: nextStateId, prevObj: null, multi });
+          if (S.epoch !== epoch0) return;
+          S.stats = r.ms;
+          g.stateId = nextStateId;
+          g.shape = r.mask ? shapeOf(r) : null;
+          g.bb = r.mask ? { x: r.x, y: r.y, w: r.w, h: r.h } : null;
+          g.cand = r.cand || null;
+          if (!g.shape) groups.splice(hit.gi, 1);
+          const nextSel = composeSession(baseSel, groups);
+          const nextSes = groups.length ? { baseSel, groups, activeId: g.shape ? g.id : groups[groups.length - 1].id, sel: nextSel } : null;
+          commitSession(prevSes, nextSes, "Remove pin");
+          return;
+        }
+      }
+    }
+
+    // 2. Choose whether this prompt refines an existing object group or creates a new group in another place
+    let targetIdx = -1;
+    let prevObj = null;
+    let label = "Select object";
+
+    if (pt && !fresh && op === "add") {
+      // Clicking + inside a subtracted region shrinks that subtracted region
+      for (let i = groups.length - 1; i >= 0; i--) {
+        if (groups[i].op === "sub" && maskAlphaAt(groups[i].shape, pt[0], pt[1]) > 20) {
+          targetIdx = i;
+          prevObj = groups[i].stateId;
+          groups[i].points.push([pt[0], pt[1], 0]);
+          label = "Add to selection";
+          break;
+        }
+      }
+      // Clicking + inside an existing object's mask or tight neighborhood refines it; elsewhere adds a new object cleanly
+      if (targetIdx < 0) {
+        for (let i = groups.length - 1; i >= 0; i--) {
+          const g = groups[i];
+          if (g.op !== "add" || !g.bb) continue;
+          const pad = g.points.some((p) => p[2] === 0)
+            ? Math.min(36, Math.max(14, 0.12 * Math.max(g.bb.w, g.bb.h)))
+            : Math.min(18, Math.max(6, 0.05 * Math.max(g.bb.w, g.bb.h)));
+          if (maskAlphaAt(g.shape, pt[0], pt[1]) > 20 || inBox(g.bb, pt[0], pt[1], pad)) {
+            targetIdx = i;
+            prevObj = g.stateId;
+            g.points.push([pt[0], pt[1], 1]);
+            label = "Add to object";
+            break;
+          }
+        }
+      }
+      if (targetIdx < 0) {
+        groups.push({ id: ++S.groupSeq, stateId: 0, op: "add", points: [[pt[0], pt[1], 1]], box: null, shape: null, bb: null, cand: null });
+        targetIdx = groups.length - 1;
+        prevObj = null;
+        label = "Add object";
+      }
+    } else if (pt && !fresh && op === "sub") {
+      // Priority 1: clicked inside the actual mask of any existing added object
+      for (let i = groups.length - 1; i >= 0; i--) {
+        if (groups[i].op === "add" && maskAlphaAt(groups[i].shape, pt[0], pt[1]) > 20) {
+          targetIdx = i;
+          prevObj = groups[i].stateId;
+          groups[i].points.push([pt[0], pt[1], 0]);
+          label = "Remove from object";
+          break;
+        }
+      }
+      // Priority 2: clicked near the edge of an existing added object (pulls bleeding mask back in)
+      if (targetIdx < 0) {
+        let bestD = Infinity;
+        for (let i = groups.length - 1; i >= 0; i--) {
+          const g = groups[i];
+          if (g.op !== "add" || !g.bb) continue;
+          const pad = Math.max(32, 0.18 * Math.max(g.bb.w, g.bb.h));
+          if (!inBox(g.bb, pt[0], pt[1], pad)) continue;
+          const cx = Math.max(g.bb.x, Math.min(pt[0], g.bb.x + g.bb.w));
+          const cy = Math.max(g.bb.y, Math.min(pt[1], g.bb.y + g.bb.h));
+          const d = Math.hypot(pt[0] - cx, pt[1] - cy);
+          if (d < bestD) { bestD = d; targetIdx = i; }
+        }
+        if (targetIdx >= 0) {
+          prevObj = groups[targetIdx].stateId;
+          groups[targetIdx].points.push([pt[0], pt[1], 0]);
+          label = "Remove from object";
+        }
+      }
+      // Priority 3: expand an existing subtracted group nearby
+      if (targetIdx < 0) {
+        for (let i = groups.length - 1; i >= 0; i--) {
+          const g = groups[i];
+          if (g.op !== "sub" || !g.bb) continue;
+          if (inBox(g.bb, pt[0], pt[1], Math.min(24, Math.max(8, 0.08 * Math.max(g.bb.w, g.bb.h))))) {
+            targetIdx = i;
+            prevObj = g.stateId;
+            g.points.push([pt[0], pt[1], 1]);
+            label = "Subtract object";
+            break;
+          }
+        }
+      }
+      // Priority 4: subtract a brand-new object/region (works even on Subject / Refine / Marquee / Lasso selections)
+      if (targetIdx < 0) {
+        groups.push({ id: ++S.groupSeq, stateId: 0, op: "sub", points: [[pt[0], pt[1], 1]], box: null, shape: null, bb: null, cand: null });
+        targetIdx = groups.length - 1;
+        prevObj = null;
+        label = "Subtract object";
+      }
+    } else {
+      // Fresh selection, box drag, or intersect
+      const gOp = fresh ? "add" : op;
+      groups.push({ id: ++S.groupSeq, stateId: 0, op: gOp, points: pt ? [[pt[0], pt[1], 1]] : [], box, shape: null, bb: null, cand: null });
+      targetIdx = groups.length - 1;
+      prevObj = null;
+      label = { new: "Select object", add: "Add object", sub: "Subtract object", int: "Intersect object" }[fresh ? "new" : op];
+    }
+
+    const g = groups[targetIdx];
+    const nextStateId = ++S.objSeq;
+    const multi = !g.box && g.points.length === 1;
+    const r = await call({ op: "decode", points: g.points, box: g.box, obj: nextStateId, prevObj, multi });
+    if (S.epoch !== epoch0) return;
+    S.stats = r.ms;
+    if (!r.mask && g.points.length < 2) { toast("Nothing found there", { info: true, ms: 1500 }); return; }
+    g.stateId = nextStateId;
+    g.shape = r.mask ? shapeOf(r) : null;
+    g.bb = r.mask ? { x: r.x, y: r.y, w: r.w, h: r.h } : null;
+    g.cand = r.cand || null;
+    if (!g.shape) groups.splice(targetIdx, 1);
+    const nextSel = composeSession(baseSel, groups);
+    const nextSes = groups.length ? { baseSel, groups, activeId: g.shape ? g.id : groups[groups.length - 1].id, sel: nextSel } : null;
+    commitSession(prevSes, nextSes, label);
+  }
+  const hasCands = () => { const g = activeGroup(); return !!(g && g.cand && g.cand.count > 1); };
   async function pickCand(idx) {
     if (!hasCands() || busy) return;
-    const cur = S.cur;
+    const epoch0 = S.epoch;
+    const prevSes = activeSession();
+    const g0 = activeGroup();
+    if (!prevSes || !g0) return;
     busy = (async () => {
       try {
-        const r = await call({ op: "pickCand", obj: cur.id, idx });
-        if (!r.mask) return;
-        const next = api.combine(cur.base, cur.op, shapeOf(r));
-        const nextCur = { ...cur, bb: { x: r.x, y: r.y, w: r.w, h: r.h }, cand: r.cand, sel: next };
-        S.cur = nextCur;
-        S.hov = null;
-        api.setSelection(next, "Object scope");
-        api.renderProps();
+        const nextStateId = ++S.objSeq;
+        const r = await call({ op: "pickCand", obj: g0.stateId, nextObj: nextStateId, idx });
+        if (S.epoch !== epoch0 || !r.mask) return;
+        const nextSes = cloneSession(prevSes);
+        const gi = nextSes.groups.findIndex((x) => x.id === g0.id);
+        if (gi < 0) return;
+        nextSes.groups[gi] = { ...nextSes.groups[gi], stateId: nextStateId, shape: shapeOf(r), bb: { x: r.x, y: r.y, w: r.w, h: r.h }, cand: r.cand };
+        nextSes.sel = composeSession(nextSes.baseSel, nextSes.groups);
+        nextSes.activeId = g0.id;
+        commitSession(prevSes, nextSes, "Object scope");
       } catch (e) { if (!e.cancelled) toast(e.message || "Object select failed", { bad: true }); }
     })().finally(() => { busy = null; api.invalidate(); });
     return busy;
   }
   function cycleCand(dir = 1) {
     if (!hasCands()) return false;
-    const c = S.cur.cand;
+    const c = activeGroup().cand;
     pickCand((c.idx + dir + c.count) % c.count);
     return true;
   }
@@ -269,9 +502,12 @@ export function createObjSel(api) {
     return busy;
   }
 
-  /** Select tool, Object shape: pointer down → a click or a box. */
+  /** Select tool, Object shape: pointer down → a click or a box. Right-click = quick − pin. */
   function gesture(p, e) {
-    const sel = api.selection(), op = sel ? api.opOf(e) : "new";
+    const sel = api.selection();
+    const rawOp = effectiveOp(e);
+    const op = sel ? rawOp : (rawOp === "sub" ? "sub" : "new");
+    const explicitSub = e.button === 2 || e.altKey;
     const [x0, y0] = api.toDoc(p);
     let moved = false;
     return {
@@ -289,8 +525,8 @@ export function createObjSel(api) {
         const b = this.draft;
         this.draft = null;
         const d = api.doc();
-        if (moved && b && b.w >= 2 && b.h >= 2) run(() => prompt({ box: [b.x, b.y, b.x + b.w, b.y + b.h], op }));
-        else if (!moved && x0 >= 0 && y0 >= 0 && x0 < d.w && y0 < d.h) run(() => prompt({ pt: [x0, y0], op }));
+        if (moved && b && b.w >= 2 && b.h >= 2) run(() => prompt({ box: [b.x, b.y, b.x + b.w, b.y + b.h], op, explicitSub }));
+        else if (!moved && x0 >= 0 && y0 >= 0 && x0 < d.w && y0 < d.h) run(() => prompt({ pt: [x0, y0], op, explicitSub }));
         api.invalidate();
       },
       cancel() { this.draft = null; api.invalidate(); },
@@ -334,48 +570,56 @@ export function createObjSel(api) {
     if (S.hovNext && S.ready && S.tier === pickTier() && S.ep === epPref()) pumpHover();
   }
 
-  /** Draw the hover tint and active prompt pins (called from the page's overlay pass with doc -> device-pixel matrix M). */
+  /** Draw the hover tint and all active prompt pins (called from the page's overlay pass with doc -> device-pixel matrix M). */
   function draw(ctx, M, accent) {
     if (!api.active()) return;
     const hv = S.hov;
+    const tintColor = S.promptMode === "sub" ? "#EF4444" : (accent || "#2F6FEB");
     if (hv && S.hoverOn && !busy) {
       const d = api.doc();
-      if (!hv.tint) {
+      if (!hv.tint || hv.tintColor !== tintColor) {
         const c = new OffscreenCanvas(hv.mask.width, hv.mask.height), g = c.getContext("2d");
         g.drawImage(hv.mask, 0, 0);
         g.globalCompositeOperation = "source-in";
-        g.fillStyle = accent || "#2F6FEB";
+        g.fillStyle = tintColor;
         g.fillRect(0, 0, c.width, c.height);
         hv.tint = c;
+        hv.tintColor = tintColor;
       }
       ctx.save();
       ctx.setTransform(M[0], M[1], M[2], M[3], M[4], M[5]);
-      ctx.globalAlpha = 0.38;
+      ctx.globalAlpha = 0.36;
       ctx.imageSmoothingEnabled = true;
       ctx.drawImage(hv.tint, 0, 0, d.w, d.h);
       ctx.restore();
     }
-    const cur = S.cur;
-    if (cur && cur.sel === api.selection() && cur.points.length) {
+    const ses = activeSession();
+    if (ses && ses.groups.length) {
       const dpr = Math.max(1, window.devicePixelRatio || 1);
       const r = 6.5 * dpr, arm = 2.8 * dpr;
       ctx.save();
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.lineCap = "round";
-      for (const [x, y, lab] of cur.points) {
-        const sx = M[0] * x + M[2] * y + M[4], sy = M[1] * x + M[3] * y + M[5];
-        ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2);
-        ctx.fillStyle = lab === 1 ? (accent || "#2F6FEB") : "#EF4444";
-        ctx.fill();
-        ctx.lineWidth = 1.75 * dpr;
-        ctx.strokeStyle = "#FFFFFF";
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.moveTo(sx - arm, sy); ctx.lineTo(sx + arm, sy);
-        if (lab === 1) { ctx.moveTo(sx, sy - arm); ctx.lineTo(sx, sy + arm); }
-        ctx.lineWidth = 1.6 * dpr;
-        ctx.strokeStyle = "#FFFFFF";
-        ctx.stroke();
+      for (const g of ses.groups) {
+        if (!g.points.length) continue;
+        const isActive = g.id === ses.activeId;
+        ctx.globalAlpha = isActive ? 1 : 0.78;
+        for (const [x, y, lab] of g.points) {
+          const isPlus = g.op === "sub" ? lab === 0 : lab === 1;
+          const sx = M[0] * x + M[2] * y + M[4], sy = M[1] * x + M[3] * y + M[5];
+          ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2);
+          ctx.fillStyle = isPlus ? (accent || "#2F6FEB") : "#EF4444";
+          ctx.fill();
+          ctx.lineWidth = 1.75 * dpr;
+          ctx.strokeStyle = "#FFFFFF";
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(sx - arm, sy); ctx.lineTo(sx + arm, sy);
+          if (isPlus) { ctx.moveTo(sx, sy - arm); ctx.lineTo(sx, sy + arm); }
+          ctx.lineWidth = 1.6 * dpr;
+          ctx.strokeStyle = "#FFFFFF";
+          ctx.stroke();
+        }
       }
       ctx.restore();
     }
@@ -424,8 +668,9 @@ export function createObjSel(api) {
         cc.getContext("2d").drawImage(r.mask, -b.x, -b.y);
         r.mask.close?.();
         const shape = shapeOf({ x: b.x, y: b.y, w: b.w, h: b.h, mask: cc, polys: o.polys });
-        S.cur = null;
-        api.setSelection(shape, "Select subject");
+        const prevSes = activeSession();
+        S.session = null;
+        api.setSelection(shape, "Select subject", { before: cloneSession(prevSes), after: null });
       } catch (e) { if (!e.cancelled) { console.warn("objsel subject:", e); toast(e.message || "Subject failed", { bad: true }); } }
       finally { job.done(); }
     })().finally(() => { busy = null; api.invalidate(); });
@@ -465,8 +710,9 @@ export function createObjSel(api) {
         for (let i = 0; i < sa.length; i++) sa[i] = sd[i * 4 + 3];
         const o = await call({ op: "blend", sam: sa, bir: r.alpha, w, h: hh, x: x0, y: y0 }, [sa.buffer, r.alpha.buffer]);
         if (!o.mask) return;
-        S.cur = null;
-        api.setSelection(shapeOf(o), "Refine edges");
+        const prevSes = activeSession();
+        S.session = null;
+        api.setSelection(shapeOf(o), "Refine edges", { before: cloneSession(prevSes), after: null });
         api.renderProps();
       } catch (e) { if (!e.cancelled) { console.warn("objsel refine:", e); toast(e.message || "Refine failed", { bad: true }); } }
       finally { job.done(); }
@@ -494,9 +740,11 @@ export function createObjSel(api) {
   function props() {
     const cur = pickTier();
     const sel = api.selection();
-    const cand = hasCands() ? S.cur.cand : null;
+    const g = activeGroup();
+    const cand = g && g.cand && g.cand.count > 1 ? g.cand : null;
     const scopeNames = ["Part", "Object", "Whole"];
-    return `<span class="grp"><button class="btn-2" type="button" data-os="subject" title="Select subject (Shift S)">${icon(SUBJ_ICON, 16)}Subject</button><button class="btn-g" type="button" data-os="refine" title="Refine edges" ${sel ? "" : "disabled"}>Refine</button></span>
+    return `<span class="grp"><div class="seg ph-osmode" role="radiogroup" aria-label="Prompt mode">${PROMPT_MODES.map(([id, , d, tip]) => `<button type="button" role="radio" data-os="mode" data-om="${id}" aria-checked="${S.promptMode === id}" aria-label="${tip}" title="${tip}">${icon(d, 14)}</button>`).join("")}</div></span>
+      <span class="grp"><button class="btn-2" type="button" data-os="subject" title="Select subject (Shift S)">${icon(SUBJ_ICON, 16)}Subject</button><button class="btn-g" type="button" data-os="refine" title="Refine edges" ${sel ? "" : "disabled"}>Refine</button></span>
       ${cand ? `<span class="grp"><div class="seg" role="radiogroup" aria-label="Object scope" title="Cycle scope (Tab)">${[0, 1, 2].map((i) => `<button type="button" role="radio" data-os="cand" data-ci="${i}" aria-checked="${cand.idx === i}" title="${scopeNames[i]} (Tab)">${i + 1}</button>`).join("")}</div></span>` : ""}
       <span class="grp"><div class="seg" role="radiogroup" aria-label="Model">${TIERS.map(([id, n]) => `<button type="button" role="radio" data-os="tier" data-ot="${id}" aria-checked="${cur === id}" title="${n}">${n}</button>`).join("")}</div><button class="btn-2 ph-caret" type="button" data-os="menu" aria-haspopup="dialog" aria-label="AI model" title="AI model">${icon("chev")}</button></span>`;
   }
@@ -549,7 +797,7 @@ export function createObjSel(api) {
         S.sampleMode = smp.dataset.osmp;
         try { localStorage.setItem("quickcut.photo.ossmp", S.sampleMode); } catch {}
         for (const x of el.querySelectorAll("[data-osmp]")) x.setAttribute("aria-checked", String(x.dataset.osmp === S.sampleMode));
-        S.emb = null; S.embKey = ""; S.hov = null; S.cur = null;
+        S.emb = null; S.embKey = ""; S.hov = null; S.session = null;
         api.invalidate();
         return;
       }
@@ -565,6 +813,7 @@ export function createObjSel(api) {
     fill();
   }
   async function onClick(b) {
+    if (b.dataset.os === "mode") return setPromptMode(b.dataset.om);
     if (b.dataset.os === "menu") return openMenu(b);
     if (b.dataset.os === "subject") return subject();
     if (b.dataset.os === "refine") return refineSel();
@@ -580,8 +829,16 @@ export function createObjSel(api) {
 
   return {
     gesture, hover, draw, props, onClick, subject, refine: refineSel, hasCands, cycleCand, pickCand,
+    snap, restore, setPromptMode, togglePromptMode, promptMode: () => S.promptMode,
     deactivate() { S.hov = null; S.hovNext = null; },
-    get state() { return { tier: pickTier(), ready: !!S.ready, ep: S.ep, busy: !!busy, cur: S.cur, hover: S.hov, hoverMs: S.hoverMs, stats: S.stats, hoverOn: S.hoverOn, sampleMode: S.sampleMode }; },
+    get state() {
+      const g = activeGroup();
+      return {
+        tier: pickTier(), ready: !!S.ready, ep: S.ep, busy: !!busy,
+        cur: g, session: S.session, promptMode: S.promptMode,
+        hover: S.hov, hoverMs: S.hoverMs, stats: S.stats, hoverOn: S.hoverOn, sampleMode: S.sampleMode,
+      };
+    },
     idle: () => busy || Promise.resolve(),
     end,
   };

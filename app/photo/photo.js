@@ -454,13 +454,23 @@ export function mount(root) {
     btn("undo").title = K.tip(u, "undo"); btn("undo").setAttribute("aria-label", K.tip(u, "undo"));
     btn("redo").title = K.tip(r, "redo"); btn("redo").setAttribute("aria-label", K.tip(r, "redo"));
   }
-  const snap = () => ({ w: doc.w, h: doc.h, crop: doc.crop, sel: doc.sel, note: doc.note, selection, layers: doc.layers.map((l) => ({ ...l })), groups: doc.groups.map((g) => ({ ...g })) });
-  function restore(s) { doc.w = s.w; doc.h = s.h; doc.crop = s.crop; doc.sel = s.sel; doc.note = s.note; selection = s.selection; doc.layers = s.layers.map((l) => ({ ...l })); doc.groups = s.groups.map((g) => ({ ...g })); }
-  /** Change the selection as its own undo step. */
-  function setSelection(next, label) {
+  const snap = () => ({ w: doc.w, h: doc.h, crop: doc.crop, sel: doc.sel, note: doc.note, selection, os: os.snap(), layers: doc.layers.map((l) => ({ ...l })), groups: doc.groups.map((g) => ({ ...g })) });
+  function restore(s) { doc.w = s.w; doc.h = s.h; doc.crop = s.crop; doc.sel = s.sel; doc.note = s.note; selection = s.selection; os.restore(s.os ?? null); doc.layers = s.layers.map((l) => ({ ...l })); doc.groups = s.groups.map((g) => ({ ...g })); }
+  /** Change the selection as its own undo step (preserving Object Select pins across Ctrl+Z / Ctrl+Y). */
+  function setSelection(next, label, osOpt = null) {
     const before = selection;
+    const beforeOs = osOpt ? osOpt.before : os.snap();
+    const afterOs = osOpt ? osOpt.after : null;
     selection = next;
-    if (before !== next && doc) push({ label, bytes: 64, undo: () => { selection = before; }, redo: () => { selection = next; } });
+    if (!osOpt) os.restore(null);
+    if ((before !== next || beforeOs !== afterOs) && doc) {
+      push({
+        label,
+        bytes: 64,
+        undo: () => { selection = before; os.restore(beforeOs); },
+        redo: () => { selection = next; os.restore(afterOs); },
+      });
+    }
     renderProps();
     invalidate();
   }
@@ -971,7 +981,8 @@ export function mount(root) {
       };
       return;
     }
-    if (e.button !== 0) return;
+    const objRightClick = e.button === 2 && !crop && !space && !zoomKey && tool === "select" && selShape === "object";
+    if (e.button !== 0 && !objRightClick) return;
     e.preventDefault();
     if (zoomKey) {
       let moved = false;
@@ -1068,7 +1079,10 @@ export function mount(root) {
     stage.style.cursor = "";
     if (space) { stage.classList.add("c-grab"); return; }
     if (c) { stage.style.cursor = c; return; }
-    if (tool === "select" && !crop) { const op = modOp || (noMods() ? selMode : "new"); if (op !== "new") { stage.style.cursor = selCursor(op); return; } }
+    if (tool === "select" && !crop) {
+      const op = modOp || (selShape === "object" ? os.promptMode() : noMods() ? selMode : "new");
+      if (op !== "new") { stage.style.cursor = selCursor(op); return; }
+    }
     const m = { move: "c-move", select: "c-cross", brush: "c-cross", eraser: "c-cross", mask: "c-cross", eyedrop: "c-cross", text: "c-text" }[tool];
     if (m) stage.classList.add(m);
   }
@@ -1495,8 +1509,8 @@ export function mount(root) {
   const opOf = (e) => (e.shiftKey && e.altKey ? "int" : e.shiftKey ? "add" : e.altKey ? "sub" : noMods() ? selMode : "new");
   // AI object selection (Select tool, Object shape): its result is a {kind: "px"} shape, applied like any other
   const os = createObjSel({
-    stage, toDoc, combine, opOf, invalidate, renderProps: () => renderProps(),
-    doc: () => doc, selection: () => selection, setSelection, selCanvas, selBounds,
+    stage, toDoc, combine, opOf, invalidate, renderProps: () => renderProps(), setCursor,
+    doc: () => doc, selection: () => selection, setSelection, selCanvas, selBounds, zoom: () => view.z,
     active: () => !!doc && !crop && tool === "select" && selShape === "object",
     ver: () => `${hi}/${hist.length}/${doc?.sel || 0}`,
     // Subject uses the background remover's model (its worker, its chosen quality and GPU/CPU choice)
@@ -4093,7 +4107,7 @@ export function mount(root) {
         ${l.kind && l.kind !== "text" ? `<span class="grp end">${l.mask ? `<button class="btn-2" type="button" data-p="refine" title="${K.tip("Refine mask", "mask")}">${icon(PI.mask)}Refine mask</button>` : `<span class="ph-split"><button class="btn-2" type="button" data-p="rmbg" title="${K.tip("Remove background", "removeBg")}">${icon(PI.cutout)}Remove background</button><button class="btn-2 ph-caret" type="button" data-p="bgmenu" aria-haspopup="dialog" aria-label="AI model" title="AI model">${icon("chev")}</button></span>`}</span>` : ""}`
         : "";
     } else if (mode === "select") {
-      html = `${noMods() ? `<span class="grp"><div class="seg ph-selmode" role="radiogroup" aria-label="Selection mode">${SEL_OPS.map(([id, label]) => `<button type="button" role="radio" data-sm="${id}" aria-checked="${selMode === id}" aria-label="${label}" title="${label}">${icon(PI[{ new: "selNew", add: "selAdd", sub: "selSub", int: "selInt" }[id]], 16)}</button>`).join("")}</div></span>` : ""}
+      html = `${noMods() && selShape !== "object" ? `<span class="grp"><div class="seg ph-selmode" role="radiogroup" aria-label="Selection mode">${SEL_OPS.map(([id, label]) => `<button type="button" role="radio" data-sm="${id}" aria-checked="${selMode === id}" aria-label="${label}" title="${label}">${icon(PI[{ new: "selNew", add: "selAdd", sub: "selSub", int: "selInt" }[id]], 16)}</button>`).join("")}</div></span>` : ""}
         ${selShape === "object" ? os.props() : ""}
         <span class="grp"><button class="btn-g" type="button" data-p="all" title="${K.tip("Select all", "selectAll")}">All</button>
         <button class="btn-g" type="button" data-p="desel" title="${K.tip("Deselect", "deselect")}" ${selection ? "" : "disabled"}>Deselect</button>
@@ -5451,6 +5465,8 @@ export function mount(root) {
   kb("deselect", "Ctrl+D", "Selection", "Deselect", () => deselect());
   kb("selectSubject", "Shift+S", "Selection", "Select subject", () => { selShape = "object"; setTool("select"); os.subject(); });
   kb("objselCand", "Tab", "Selection", "Cycle object scope", () => os.cycleCand(1), () => tool === "select" && selShape === "object" && os.hasCands(), { ctx: "objsel" });
+  kb("objselMode", "X", "Selection", "Add ↔ Remove", () => os.togglePromptMode(), () => tool === "select" && selShape === "object", { ctx: "objsel" });
+  info("Right-click", "Selection", "Remove point / pin");
   kb("selMask", "Ctrl+Shift+K", "Selection", "Mask from selection", () => selectionToMask());
   kb("fillFg", "Alt+Backspace", "Selection", "Fill foreground", () => fillSelection(brush.color));
   kb("fillBg", "Ctrl+Backspace", "Selection", "Fill background", () => fillSelection(brush.bg));
@@ -5470,7 +5486,7 @@ export function mount(root) {
   kb("brushLarger", "]", "Brush & eraser", "Larger", () => brushKey(true, false), () => isPaint(), { ctx: "paint" });
   kb("brushSofter", "Shift+[", "Brush & eraser", "Softer", () => brushKey(false, true), () => isPaint(), { ctx: "paint" });
   kb("brushHarder", "Shift+]", "Brush & eraser", "Harder", () => brushKey(true, true), () => isPaint(), { ctx: "paint" });
-  kb("swapColors", "X", "Brush & eraser", "Swap colours", () => swapColors(), () => tool !== "mask", { ctx: "paint" });
+  kb("swapColors", "X", "Brush & eraser", "Swap colours", () => swapColors(), () => tool !== "mask" && !(tool === "select" && selShape === "object"), { ctx: "paint" });
   kb("defaultColors", "D", "Brush & eraser", "Default colours", () => resetColors());
   info("Alt click", "Brush & eraser", "Pick colour");
   info("Shift click", "Brush & eraser", "Straight line");

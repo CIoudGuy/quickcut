@@ -299,13 +299,20 @@ function frameScale() {
   const F = md.frame || md.size, s = F / Math.max(W, H);
   return [Math.round(W * s) / W, Math.round(H * s) / H];
 }
-async function runDecoder(points, box, obj, multi, hover = false) {
+const MAX_OBJ_STATES = 32;
+function rememberState(map, key, val) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, val);
+  while (map.size > MAX_OBJ_STATES) map.delete(map.keys().next().value);
+}
+async function runDecoder(points, box, obj, multi, hover = false, prevObj = undefined) {
   const [fx, fy] = frameScale();
   const P = [], L = [];
   if (box) { P.push(box[0] * fx, box[1] * fy, box[2] * fx, box[3] * fy); L.push(2, 3); }
   for (const [x, y, l] of points) { P.push(x * fx, y * fy); L.push(l); }
   if (!box || md.family === "sam2") { P.push(0, 0); L.push(-1); } // SAM 2 merges a box into the points and always pads
-  const n = L.length, prev = obj != null ? objs.get(obj) : null;
+  const prevKey = prevObj === undefined ? obj : prevObj;
+  const n = L.length, prev = prevKey != null ? objs.get(prevKey) : null;
   // a box alone goes to the box decoder when the model has one (Max: SAM-HQ2's, whose extra HQ mask is
   // added: much better edges for a box, worse for clicks; measured in OBJECT_SELECT.md)
   const D = box && !points.length && decBox ? decBox : dec, hq = D === decBox;
@@ -371,8 +378,8 @@ async function runDecoder(points, box, obj, multi, hover = false) {
       if (ref) { lr = ref; list[idx].arr = ref; }
     }
     if (obj != null) {
-      objs.set(obj, lr);
-      cands.set(obj, { side, masks: list.map((x) => x.arr), scores: list.map((x) => x.score), idx, points: points.map((p) => [...p]), hqDone: list.map((_, i) => i === idx) });
+      rememberState(objs, obj, lr);
+      rememberState(cands, obj, { side, masks: list.map((x) => x.arr), scores: list.map((x) => x.score), idx, points: points.map((p) => [...p]), hqDone: list.map((_, i) => i === idx) });
       cand = { idx, count: list.length };
     }
   } else {
@@ -390,7 +397,7 @@ async function runDecoder(points, box, obj, multi, hover = false) {
       if (ref) lr = ref;
     }
     if (obj != null) {
-      objs.set(obj, lr);
+      rememberState(objs, obj, lr);
       cands.delete(obj);
     }
   }
@@ -548,27 +555,29 @@ function materializeMask(lr, side, score, t0, tDec, cand = null) {
   const polys = outline(L, w, h, bx, by);
   return { mask: c.transferToImageBitmap(), x: bx, y: by, w, h, polys, score, cand, ms: { dec: tDec - t0, total: performance.now() - t0 } };
 }
-async function pickCand({ obj, idx }) {
+async function pickCand({ obj, nextObj = null, idx }) {
   if (!img) throw new Error("not ready");
   const c = cands.get(obj);
   if (!c) return { mask: null };
   const i = ((idx % c.masks.length) + c.masks.length) % c.masks.length;
-  c.idx = i;
   const t0 = performance.now();
-  if (decBox && c.hqDone && !c.hqDone[i] && c.points?.length) {
-    c.hqDone[i] = true;
-    const ref = await refineWithHqBox(c.masks[i], c.side, c.points);
-    if (ref) c.masks[i] = ref;
+  const masks = c.masks.slice(), hqDone = c.hqDone ? c.hqDone.slice() : null;
+  if (decBox && hqDone && !hqDone[i] && c.points?.length) {
+    hqDone[i] = true;
+    const ref = await refineWithHqBox(masks[i], c.side, c.points);
+    if (ref) masks[i] = ref;
   }
-  const lr = c.masks[i];
-  objs.set(obj, lr);
+  const lr = masks[i];
+  const target = nextObj != null ? nextObj : obj;
+  rememberState(objs, target, lr);
+  rememberState(cands, target, { ...c, masks, hqDone, idx: i });
   const tDec = performance.now();
-  return materializeMask(lr, c.side, c.scores[i], t0, tDec, { idx: i, count: c.masks.length });
+  return materializeMask(lr, c.side, c.scores[i], t0, tDec, { idx: i, count: masks.length });
 }
-async function decode({ points = [], box = null, obj = null, multi = false, hover = null }) {
+async function decode({ points = [], box = null, obj = null, prevObj = undefined, multi = false, hover = null }) {
   if (!dec || !img) throw new Error("not ready");
   const t0 = performance.now();
-  const { lr, side, score, cand } = await runDecoder(points, box, obj, multi, !!hover);
+  const { lr, side, score, cand } = await runDecoder(points, box, obj, multi, !!hover, prevObj);
   const tDec = performance.now();
   if (hover) {
     const at = sampler(lr, side);
